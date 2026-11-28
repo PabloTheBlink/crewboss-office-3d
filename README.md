@@ -6,41 +6,60 @@ A standalone 3D office UI for the crewboss agent orchestrator. It shows running 
 
 ## Install
 
-Install the package globally:
+### Install as a crewboss mod
 
 ```sh
-npm i -g crewboss-office-3d
+crewboss mod add github:PabloTheBlink/crewboss-office-3d
 ```
 
-Or clone this repository and use its `web` folder directly. No build or runtime dependencies are needed.
-
-## Use with crewboss
-
-Set the UI folder in `crewboss.json`:
+crewboss shows a review and pins the commit. Then set the mod as the UI in `crewboss.json`:
 
 ```json
 {
-  "ui": "<path to crewboss-office-3d>/web"
+  "ui": "mod:office-3d"
 }
 ```
 
-For a global npm installation, the folder is:
+Run the server and open the printed URL:
 
 ```sh
-$(npm root -g)/crewboss-office-3d/web
+crewboss serve
 ```
 
-You can also select the folder when starting the server:
+Update the mod later with:
 
 ```sh
-crewboss serve --ui <path>
+crewboss mod update office-3d
+```
+
+### Manual install
+
+Clone this repository or install the package with `npm i -g crewboss-office-3d`, then use its `web` folder. No build or runtime dependencies are needed. Set the UI folder in `crewboss.json`:
+
+```json
+{
+  "ui": "<path>/web"
+}
+```
+
+Or select it when starting the server:
+
+```sh
+crewboss serve --ui <path>/web
 ```
 
 Open the URL printed by `crewboss serve`, including its access token. Presence hooks report main sessions to the engine; sessions that send presence appear as CEOs in the office, with the agents they direct. Sessions without presence do not appear as CEOs.
 
 ## Make your own office
 
-Any static folder with an `index.html` that calls the crewboss `/api/` can be served with the `ui` setting or `crewboss serve --ui`. This repository is one example of that UI contract.
+Any repository with a `crewboss-mod.json` manifest and a `ui` folder containing an `index.html` that calls the same-origin `/api/` served by `crewboss serve` is an office. Add the GitHub topic `crewboss-mod` so `crewboss mod search` finds it. The minimal manifest is:
+
+```json
+{
+  "name": "my-office",
+  "ui": "ui"
+}
+```
 
 ## Credits
 
