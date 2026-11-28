@@ -6,6 +6,7 @@ import {
   planZones, presentChildren, roomSize, selectPeople, signalPriority, signalsOf, viewAvoid, viewInsets, wallLayout, zoneNameOf,
   CEO_DESK_X, CEO_JACKETS, CEO_SLOT_Z, MAX_CEOS, SUITE_D, SUITE_W, ceoAgentSet, ceoLook, ceoPlacement,
   ceoHudLine, ceoLabelOf, directingText, selectCeos, wholeBox, windowZs,
+  isTaskStale, projectNameOf, projectNamesOf,
 } from '../web/logic.js';
 
 const NOW = Date.parse('2026-11-23T12:00:00.000Z');
@@ -118,6 +119,27 @@ test('formatAgo', () => {
   assert.equal(formatAgo(10_000), 'just now');
   assert.equal(formatAgo(4 * MIN + 5000), '4 min ago');
   assert.equal(formatAgo(Number.NaN), '');
+});
+
+test('isTaskStale: only in-progress tasks older than two days are stale; missing or invalid dates are not', () => {
+  const now = NOW;
+  assert.equal(isTaskStale({ status: 'in_progress', updated_at: new Date(now - 2 * 24 * 60 * 60 * 1000 - 1).toISOString() }, now), true);
+  assert.equal(isTaskStale({ status: 'in_progress', updated_at: new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString() }, now), false);
+  assert.equal(isTaskStale({ status: 'in_progress', updated_at: iso(1) }, now), false);
+  assert.equal(isTaskStale({ status: 'in_progress' }, now), false);
+  assert.equal(isTaskStale({ status: 'in_progress', updated_at: 'not a date' }, now), false);
+  assert.equal(isTaskStale({ status: 'open', updated_at: iso(4 * 24 * 60 * 60 * 1000) }, now), false);
+  assert.equal(isTaskStale({ status: 'done', updated_at: iso(4 * 24 * 60 * 60 * 1000) }, now), false);
+});
+
+test('projectNameOf resolves API names and record project_name, with the ID as fallback', () => {
+  const names = projectNamesOf([{ id: 'p-1', name: 'Crewboss' }, { id: 2, name: 'Office' }]);
+  assert.deepEqual([...names], [['p-1', 'Crewboss'], ['2', 'Office']]);
+  assert.equal(projectNameOf('p-1', names), 'Crewboss');
+  assert.equal(projectNameOf(2, names), 'Office');
+  assert.equal(projectNameOf('p-1', names, 'Preferred name'), 'Preferred name');
+  assert.equal(projectNameOf('unknown', names), 'unknown');
+  assert.equal(projectNameOf(null, names), 'workspace');
 });
 
 test('layoutLabels hides the lower-priority label of an overlapping pair and keeps the rest', () => {
@@ -451,6 +473,13 @@ test('zoneNameOf: the project of a routine, the repository of an agent, workspac
   assert.equal(zoneNameOf({ kind: 'routine', name: 'gone', repo: 'foreman' }, projects), 'foreman');
   assert.equal(zoneNameOf({ kind: 'agent', name: 'dev', repo: 'foreman' }, projects), 'foreman');
   assert.equal(zoneNameOf({ kind: 'agent', name: 'dev', repo: null }), 'workspace');
+});
+
+test('zoneNameOf uses the project display name for routine and repository IDs', () => {
+  const projects = new Map([['project-id', 'Friendly project']]);
+  assert.equal(zoneNameOf({ kind: 'routine', name: 'audit', repo: 'x' }, new Map([['audit', 'project-id']]), projects), 'Friendly project');
+  assert.equal(zoneNameOf({ kind: 'agent', name: 'dev', repo: 'project-id' }, new Map(), projects), 'Friendly project');
+  assert.equal(zoneNameOf({ kind: 'agent', name: 'dev', repo: 'unknown-id' }, new Map(), projects), 'unknown-id');
 });
 
 test('planZones: one zone per repository in the history and per routine project, alphabetical, stable between polls', () => {

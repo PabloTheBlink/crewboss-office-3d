@@ -13,7 +13,7 @@
 import {
   BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, ZONES_START_Z, assignSeats, appearanceOf,
   ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, fitFontSize, fitPill, formatElapsed, frameBox, hashOf,
-  briefPulse, initialView, layoutLabels, layoutZones, nudgeClearOf, parseTime, planZones, presentChildren, roomSize, selectCeos, selectPeople,
+  briefPulse, initialView, isTaskStale, layoutLabels, layoutZones, nudgeClearOf, parseTime, planZones, presentChildren, projectNameOf, projectNamesOf, roomSize, selectCeos, selectPeople,
   signalPriority, signalsOf, viewAvoid, wallLayout, wholeBox, windowZs, zoneNameOf,
 } from './logic.js';
 
@@ -64,6 +64,10 @@ const CODE_COLORS = ['#f2c48d', '#e7a98d', '#d8d0a8', '#c9b8a6', '#9fb7a4'];
 function truncate(text, max) {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function localDateParam(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
 
 /** Seeded random numbers, so generated textures look the same on every load. */
@@ -1756,6 +1760,17 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     ctx.fillRect(0, 0, 256, 256);
     ctx.fillStyle = 'rgba(0,0,0,0.08)';
     ctx.fillRect(0, 0, 256, 26);
+    if (isTaskStale(task)) {
+      ctx.strokeStyle = '#4b5563';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(232, 14, 8, 0, Math.PI * 2);
+      ctx.moveTo(232, 14);
+      ctx.lineTo(232, 9);
+      ctx.moveTo(232, 14);
+      ctx.lineTo(236, 16);
+      ctx.stroke();
+    }
     ctx.fillStyle = '#1f2328';
     ctx.font = 'bold 30px system-ui, sans-serif';
     ctx.textBaseline = 'top';
@@ -1788,7 +1803,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     texture.needsUpdate = true;
   }
 
-  function updatePostits(tasks) {
+  function updatePostits(tasks, projectNames) {
     const byStatus = Object.fromEntries(COLUMNS.map(([s]) => [s, []]));
     for (const task of tasks) (byStatus[task.status] ?? byStatus.open).push(task);
     const counts = Object.fromEntries(Object.entries(byStatus).map(([s, list]) => [s, list.length]));
@@ -1824,11 +1839,15 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         scene.add(postit.mesh);
         postits.set(id, postit);
       }
-      const key = `${task.title}|${task.priority}|${task.project}|${task.assignee}`;
+      const project = projectNameOf(task.project, projectNames, task.project_name);
+      const key = `${task.title}|${task.priority}|${project}|${task.assignee}|${isTaskStale(task)}`;
       if (key !== postit.key) {
         postit.key = key;
-        drawPostit(postit, task);
+        drawPostit(postit, { ...task, project });
       }
+      const stale = isTaskStale(task);
+      postit.mesh.material.transparent = stale;
+      postit.mesh.material.opacity = stale ? 0.58 : 1;
       postit.mesh.position.set(x, y, BACK_Z + 0.08);
     }
   }
@@ -1945,7 +1964,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   // ---- Applying data -----------------------------------------------------------------------
   const state = {
-    tasks: [], runs: [], routines: [], presence: [], events: [], tasksError: null, updated: null, error: null, hiddenZones: 0,
+    tasks: [], runs: [], routines: [], projects: [], presence: [], events: [], tasksError: null, updated: null, error: null, hiddenZones: 0,
   };
   const MAX_EVENTS = 400; // the latest run events kept for signalsOf
 
@@ -1955,16 +1974,17 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const signals = signalsOf(state.events, now);
     // Zones: one per repository in the run history and per routine project (planZones), in a stable
     // order, whether anybody works there or not. Tasks only add to the open count of the sign.
-    const plan = planZones({ runs, routines, sticky: [...zones.values()].map((z) => z.name), max: MAX_ZONES });
+    const projectNames = projectNamesOf(state.projects);
+    const plan = planZones({ runs, routines, sticky: [...zones.values()].map((z) => z.name), max: MAX_ZONES, projectNames });
     state.hiddenZones = plan.hidden;
     const info = new Map(plan.zones.map((z) => [z.key, { key: z.key, name: z.name, working: 0, open: 0, people: [] }]));
     for (const task of tasks) {
-      const z = info.get(String(task.project || 'workspace').toLowerCase());
+      const z = info.get(projectNameOf(task.project, projectNames, task.project_name).toLowerCase());
       if (z && task.status !== 'done') z.open += 1;
     }
-    const routineProject = new Map(routines.map((r) => [r.name, r.project]));
+    const routineProject = new Map(routines.map((r) => [r.name, projectNameOf(r.project, projectNames, r.project_name)]));
     for (const p of selectPeople(runs)) {
-      const z = info.get(zoneNameOf(p.run, routineProject).toLowerCase());
+      const z = info.get(zoneNameOf(p.run, routineProject, projectNames).toLowerCase());
       if (!z) continue;
       z.people.push(p);
       if (p.state === 'working') z.working += 1;
@@ -2040,7 +2060,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     }
     updateFrames(kept);
 
-    updatePostits(tasks);
+    updatePostits(tasks, projectNames);
     updateCalendar(routines);
     applyCeos();
     updateHud();
@@ -2106,6 +2126,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const working = [...people.values()].filter((person) => person.state === 'working')
       .sort((a, b) => parseTime(a.run.started_at) - parseTime(b.run.started_at));
     const open = state.tasks.filter((t) => t.status !== 'done').length;
+    const stale = state.tasks.filter((t) => isTaskStale(t)).length;
     const running = state.runs.filter((r) => r.status === 'running' && !r.dry_run).length;
     const legend = Object.entries(STATUS_COLORS).filter(([s]) => s !== 'skipped').map(([status, color]) => {
       const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
@@ -2113,7 +2134,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       return el('span', {}, dot, STATUS_TEXT[status]);
     });
     hudStatus.replaceChildren(...presentChildren([
-      el('div', { text: `${running} working · ${open} open task${open === 1 ? '' : 's'} · ${state.routines.length} routine${state.routines.length === 1 ? '' : 's'}` }),
+      el('div', { text: `${running} working · ${open} open task${open === 1 ? '' : 's'} · ${stale} stale · ${state.routines.length} routine${state.routines.length === 1 ? '' : 's'}` }),
       state.hiddenZones ? el('div', { text: `${state.hiddenZones} more project(s) not shown` }) : null,
       state.tasksError ? el('div', { text: `Tasks: ${state.tasksError}` }) : null,
       el('div', { text: state.error ? `Update failed: ${state.error}` : `Updated ${state.updated ? state.updated.toLocaleTimeString() : '…'}` }),
@@ -2200,8 +2221,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     again = false;
     try {
       const since = state.events.length ? state.events[state.events.length - 1].id : 0;
-      const [tasks, runs, routines, presence, events] = await Promise.all([
-        api('GET', '/tasks?status=all').then((list) => {
+      const [tasks, runs, routines, projects, presence, events] = await Promise.all([
+        api('GET', `/tasks?done_since=${localDateParam()}`).then((list) => {
           state.tasksError = null;
           return list;
         }).catch((err) => {
@@ -2211,6 +2232,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         }),
         api('GET', '/runs?limit=100'),
         api('GET', '/routines'),
+        api('GET', '/projects'),
         api('GET', '/presence').catch((err) => {
           if (err instanceof Unauthorized) throw err;
           return []; // the office works without CEOs
@@ -2222,7 +2244,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       ]);
       if (stopped) return;
       const allEvents = [...state.events, ...(Array.isArray(events) ? events : [])].slice(-MAX_EVENTS);
-      Object.assign(state, { tasks, runs, routines, presence, events: allEvents, updated: new Date(), error: null });
+      Object.assign(state, { tasks, runs, routines, projects, presence, events: allEvents, updated: new Date(), error: null });
       applyData();
     } catch (err) {
       if (err instanceof Unauthorized) {

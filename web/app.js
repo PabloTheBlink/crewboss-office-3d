@@ -4,7 +4,7 @@
  * when you click its objects or the menu. Without WebGL (or if Three.js cannot load) the same
  * panels are shown as a plain page, so crewboss is never unusable.
  */
-import { presentChildren } from './logic.js';
+import { presentChildren, projectNameOf, projectNamesOf } from './logic.js';
 
 const main = document.getElementById('main');
 const statusBox = document.getElementById('status');
@@ -67,6 +67,10 @@ async function api(method, path, body) {
   if (res.status === 401) throw new Unauthorized();
   if (!res.ok) throw new Error(data.error || `request failed (${res.status})`);
   return data;
+}
+
+async function projectsMap() {
+  return projectNamesOf(await api('GET', '/projects'));
 }
 
 function formatTime(value) {
@@ -206,7 +210,7 @@ window.addEventListener('popstate', route);
 async function showTasks(project = '', status = 'all') {
   const query = new URLSearchParams({ status });
   if (project) query.set('project', project);
-  const tasks = await api('GET', `/tasks?${query}`);
+  const [tasks, projectNames] = await Promise.all([api('GET', `/tasks?${query}`), projectsMap()]);
 
   const filter = el('input', { type: 'search', value: project, placeholder: 'All projects' });
   const statusSelect = el('select', {}, options(['all', ...Object.keys(STATUS_LABELS)], status, { all: 'All', ...STATUS_LABELS }));
@@ -220,7 +224,7 @@ async function showTasks(project = '', status = 'all') {
     return el('section', { class: 'column', 'aria-labelledby': `col-${s}` },
       el('h3', { id: `col-${s}` }, STATUS_LABELS[s], ' ', el('span', { class: 'muted', text: String(items.length) })),
       items.length
-        ? el('ul', { class: 'cards' }, items.map((task) => el('li', {}, taskCard(task))))
+        ? el('ul', { class: 'cards' }, items.map((task) => el('li', {}, taskCard(task, projectNames))))
         : el('p', { class: 'muted', text: 'No tasks.' }));
   });
 
@@ -230,11 +234,11 @@ async function showTasks(project = '', status = 'all') {
     el('div', { class: 'stack' }, columns)];
 }
 
-function taskCard(task) {
+function taskCard(task, projectNames) {
   return el('button', { type: 'button', class: 'card', onclick: () => open('task', task.id) },
     el('span', { class: 'title', text: task.title }),
     el('span', { class: 'meta' },
-      el('span', { text: task.project }),
+      el('span', { text: projectNameOf(task.project, projectNames, task.project_name) }),
       task.priority ? badge(task.priority) : null,
       el('span', { text: task.assignee || 'unassigned' })));
 }
@@ -267,7 +271,8 @@ async function showNewTask(project = '') {
 }
 
 async function showTask(id) {
-  const task = await api('GET', `/tasks/${encodeURIComponent(id)}`);
+  const [task, projectNames] = await Promise.all([api('GET', `/tasks/${encodeURIComponent(id)}`), projectsMap()]);
+  const projectName = projectNameOf(task.project, projectNames, task.project_name);
   const save = async (changes, message) => {
     try {
       await api('PATCH', `/tasks/${encodeURIComponent(id)}`, changes);
@@ -306,7 +311,7 @@ async function showTask(id) {
 
   const comments = task.comments ?? [];
   return [`${task.id} · ${task.title}`,
-    el('p', { class: 'meta' }, badge(task.status), el('span', { text: `Project ${task.project}` }), el('span', { text: `Created ${formatTime(task.created_at)}` })),
+    el('p', { class: 'meta' }, badge(task.status), el('span', { text: `Project ${projectName}` }), el('span', { text: `Created ${formatTime(task.created_at)}` })),
     edit,
     el('h3', { text: 'Comments' }),
     comments.length
@@ -315,13 +320,13 @@ async function showTask(id) {
         el('p', { text: c.body }))))
       : el('p', { class: 'muted', text: 'No comments yet.' }),
     commentForm,
-    el('p', {}, el('button', { type: 'button', onclick: () => open('tasks', task.project), text: `All tasks of ${task.project}` }))];
+    el('p', {}, el('button', { type: 'button', onclick: () => open('tasks', task.project), text: `All tasks of ${projectName}` }))];
 }
 
 // ---- Routines -----------------------------------------------------------------------------
 
 async function showRoutines() {
-  const routines = await api('GET', '/routines');
+  const [routines, projectNames] = await Promise.all([api('GET', '/routines'), projectsMap()]);
   if (!routines.length) {
     return ['Routines', el('p', { class: 'muted', text: 'No routines in the configuration.' })];
   }
@@ -352,7 +357,7 @@ async function showRoutines() {
         el('span', { text: `next run ${r.next_run ? formatTime(r.next_run) : '—'}` }),
         el('span', { text: r.choice }),
         el('span', { text: `${r.mode} mode` }),
-        el('span', { text: `project ${r.project}` })),
+        el('span', { text: `project ${projectNameOf(r.project, projectNames, r.project_name)}` })),
       last
         ? el('div', { class: 'meta' }, el('span', { text: 'Last run:' }), badge(last.status), el('span', { text: formatTime(last.started_at) }),
           el('span', { text: formatDuration(last.duration_ms) }), last.summary ? el('span', { text: last.summary }) : null,

@@ -21,6 +21,23 @@ export function parseTime(value) {
   return typeof value === 'string' ? Date.parse(value) : Number.NaN;
 }
 
+/** Whether an in-progress task has had no update for more than two days. */
+export function isTaskStale(task, now = Date.now()) {
+  if (task?.status !== 'in_progress' || !task.updated_at) return false;
+  const updated = parseTime(task.updated_at);
+  return Number.isFinite(updated) && now - updated > 2 * 24 * 60 * 60 * 1000;
+}
+
+/** Map project IDs to display names from the projects endpoint. */
+export function projectNamesOf(projects = []) {
+  return new Map(projects.map((project) => [String(project.id), String(project.name)]));
+}
+
+/** Display a project name supplied by a record or projects lookup, falling back to its ID. */
+export function projectNameOf(projectId, projectNames = new Map(), suppliedName = '') {
+  return String(suppliedName || projectNames.get(String(projectId)) || projectId || 'workspace');
+}
+
 /**
  * What a run is in the office: 'working' (status running) or 'hidden'. Only running runs are
  * people; finished, dry and skipped runs are never drawn (the Runs panel keeps them).
@@ -540,9 +557,9 @@ export function initialView(workingPeople) {
 }
 
 /** Zone name of a run: a routine's project, else the repository of the run; `workspace` when unknown. */
-export function zoneNameOf(run, routineProject = new Map()) {
-  const name = run.kind === 'routine' ? (routineProject.get(run.name) ?? run.repo) : run.repo;
-  return String(name || 'workspace');
+export function zoneNameOf(run, routineProject = new Map(), projectNames = new Map()) {
+  const id = run.kind === 'routine' ? (routineProject.get(run.name) ?? run.repo) : run.repo;
+  return projectNameOf(id, projectNames);
 }
 
 /**
@@ -552,8 +569,8 @@ export function zoneNameOf(run, routineProject = new Map()) {
  * zones with someone working are kept first, then the others in alphabetical order.
  * Returns {zones: [{key, name}], hidden}.
  */
-export function planZones({ runs = [], routines = [], sticky = [], max = 12 } = {}) {
-  const routineProject = new Map(routines.map((r) => [r.name, r.project]));
+export function planZones({ runs = [], routines = [], sticky = [], max = 12, projectNames = new Map() } = {}) {
+  const routineProject = new Map(routines.map((r) => [r.name, projectNameOf(r.project, projectNames, r.project_name)]));
   const names = new Map();
   const working = new Set();
   const add = (name) => {
@@ -563,9 +580,9 @@ export function planZones({ runs = [], routines = [], sticky = [], max = 12 } = 
     return key;
   };
   for (const name of sticky) add(name);
-  for (const routine of routines) add(routine.project);
+  for (const routine of routines) add(projectNameOf(routine.project, projectNames, routine.project_name));
   for (const run of runs) {
-    const key = add(zoneNameOf(run, routineProject));
+    const key = add(zoneNameOf(run, routineProject, projectNames));
     if (classifyRun(run) === 'working') working.add(key);
   }
   const keys = [...names.keys()].sort((a, b) => a.localeCompare(b));
