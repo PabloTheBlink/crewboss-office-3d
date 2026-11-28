@@ -1,0 +1,9 @@
+{
+  "name": "crewboss-office",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "files": ["web"],
+  "engines": { "node": ">=22.13" },
+  "scripts": { "test": "node --test" }
+}
