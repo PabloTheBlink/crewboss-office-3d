@@ -1,4 +1,4 @@
-# crewboss-office
+# crewboss-office-3d
 
 A standalone 3D office UI for the crewboss agent orchestrator. It shows running agents at desks, main sessions as CEOs, and tasks, routines, reports, runs, and memory around the office. The same panels remain available as a plain page when WebGL is unavailable. The UI is a static folder served by `crewboss serve`; it calls the engine's same-origin `/api/` endpoints.
 
@@ -9,7 +9,7 @@ A standalone 3D office UI for the crewboss agent orchestrator. It shows running 
 Install the package globally:
 
 ```sh
-npm i -g crewboss-office
+npm i -g crewboss-office-3d
 ```
 
 Or clone this repository and use its `web` folder directly. No build or runtime dependencies are needed.
@@ -20,14 +20,14 @@ Set the UI folder in `crewboss.json`:
 
 ```json
 {
-  "ui": "<path to crewboss-office>/web"
+  "ui": "<path to crewboss-office-3d>/web"
 }
 ```
 
 For a global npm installation, the folder is:
 
 ```sh
-$(npm root -g)/crewboss-office/web
+$(npm root -g)/crewboss-office-3d/web
 ```
 
 You can also select the folder when starting the server:
