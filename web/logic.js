@@ -71,10 +71,48 @@ export function selectPeople(runs) {
     .sort((a, b) => byStart(a.run, b.run));
 }
 
-export const HAIR_COLORS = ['#2b1d14', '#5a3a22', '#a9743c', '#d9b36a', '#7b2d1e', '#2f2f35', '#b8b8bf'];
+/**
+ * Pairs of desk neighbours in the same zone (desks 0-1, 2-3, ...), so they can glance at each other
+ * now and then; an odd person out has no pair. `people` are {zoneKey, desk: {index}}.
+ */
+export function sharedZonePairs(people) {
+  const byZone = new Map();
+  for (const person of people) {
+    if (!byZone.has(person.zoneKey)) byZone.set(person.zoneKey, []);
+    byZone.get(person.zoneKey).push(person);
+  }
+  const pairs = [];
+  for (const occupants of byZone.values()) {
+    occupants.sort((a, b) => a.desk.index - b.desk.index);
+    for (let i = 1; i < occupants.length; i += 2) pairs.push([occupants[i - 1], occupants[i]]);
+  }
+  return pairs;
+}
+
+/** A short bump from 0 to 1 and back over `duration` seconds after `start` (0 outside it): reactions. */
+export function briefPulse(t, start, duration) {
+  const progress = (t - start) / duration;
+  return progress > 0 && progress < 1 ? Math.sin(Math.PI * progress) : 0;
+}
+
+export const HAIR_COLORS = ['#2b1d14', '#5a3a22', '#a9743c', '#d9b36a', '#7b2d1e', '#3a2f2a', '#b8afa6'];
 export const SKIN_TONES = ['#f3d2b3', '#e5b88e', '#c8956b', '#a06b45', '#7a4b2f'];
 export const HAIR_STYLES = ['short', 'long', 'bun', 'bald', 'curly'];
 export const ACCESSORIES = ['none', 'glasses', 'headband'];
+/**
+ * Shirts, in the muted warm palette of the office (clay, mustard, olive, sage, dusty blue, plum,
+ * sand, umber), as {h, s, l}: they tell personas apart without competing with the status colours.
+ */
+export const SHIRTS = [
+  { h: 14 / 360, s: 0.46, l: 0.54 },
+  { h: 38 / 360, s: 0.52, l: 0.56 },
+  { h: 62 / 360, s: 0.22, l: 0.46 },
+  { h: 96 / 360, s: 0.16, l: 0.6 },
+  { h: 208 / 360, s: 0.2, l: 0.56 },
+  { h: 326 / 360, s: 0.16, l: 0.5 },
+  { h: 30 / 360, s: 0.3, l: 0.7 },
+  { h: 22 / 360, s: 0.24, l: 0.36 },
+];
 
 /**
  * Look of a person. Everything that identifies the persona (shirt, skin, hairstyle) comes from
@@ -89,12 +127,12 @@ export function appearanceOf(run, n = 1, count = 1) {
     hairStyle: HAIR_STYLES[(h >>> 8) % HAIR_STYLES.length],
     hairColor: HAIR_COLORS[((h >>> 12) + (several ? n - 1 : 0)) % HAIR_COLORS.length],
     accessory: several ? ACCESSORIES[(n - 1) % ACCESSORIES.length] : 'none',
-    shirt: { h: (h % 360) / 360, s: 0.55, l: 0.5 },
+    shirt: { ...SHIRTS[h % SHIRTS.length] },
     vest: null,
   };
   if (run.kind === 'routine') {
     look.shirt = { h: 0, s: 0, l: 0.93 };
-    look.vest = { h: (h % 360) / 360, s: 0.7, l: 0.45 };
+    look.vest = { ...SHIRTS[h % SHIRTS.length] };
   }
   return look;
 }
@@ -197,22 +235,36 @@ export function layoutZones(zones, { maxRowWidth = 44, gap = 1.5, rowGap = 1.5, 
   return { positions, width, depth: rows.length ? z - rowGap : startZ };
 }
 
+const BOX_EDGES = [
+  [0, 1], [2, 3], [4, 5], [6, 7],
+  [0, 2], [1, 3], [4, 6], [5, 7],
+  [0, 4], [1, 5], [2, 6], [3, 7],
+];
+
 /**
- * Camera that frames a box on the floor ({minX, maxX, minZ, maxZ, height}) seen from the front and
+ * Camera that frames a box on the floor ({minX, maxX, minZ, maxZ, height}, or an array of them) seen from the front and
  * above. `fov` is the vertical field of view in degrees. Returns {target, position, distance}.
- * The camera looks along a fixed direction (`elevation`); it is as close as it can be with every
+ * The camera looks along a fixed direction (`elevation` above the floor, turned `azimuth` radians
+ * from the front: negative looks from the front-left); it is as close as it can be with every
  * corner of the box (grown by `margin`) inside the free part of the view, which is centred on the
- * overlays' free area (`insetLeft`/`insetRight` are the fractions covered on each side) and on the
- * box as it appears on screen, so the room fills what is left of the window.
+ * overlays' free area (`insetLeft`/`insetRight` are the fractions covered on each side; `overlays`
+ * are partial-height corner rects `{side: 'left'|'right', x0, x1, y0, y1}` in NDC so content below
+ * a top-left HUD can still use the full width) and on the box as it appears on screen, so the room
+ * fills what is left of the window. With `alignTop`, the box touches the top of the free area
+ * instead of being centred: the spare height goes to the floor in front of it, never to the
+ * background above the walls.
  */
 export function frameBox(box, {
-  fov = 45, aspect = 1.6, elevation = 0.66, margin = 0.3, insetLeft = 0, insetRight = 0, pad = 0.03,
+  fov = 45, aspect = 1.6, elevation = 0.66, azimuth = 0, margin = 0.3, insetLeft = 0, insetRight = 0, pad = 0.03,
+  alignTop = false, overlays = [],
 } = {}) {
-  const height = box.height ?? 3;
+  // Several boxes (an array) are framed together: only their own corners count, not their union's.
+  const boxes = Array.isArray(box) ? box : [box];
+  const height = Math.max(...boxes.map((b) => b.height ?? 3));
   const tanV = Math.tan((fov * Math.PI) / 360);
   const tanH = tanV * Math.max(0.2, aspect);
-  const cx = (box.minX + box.maxX) / 2;
-  const cz = (box.minZ + box.maxZ) / 2;
+  const cx = (Math.min(...boxes.map((b) => b.minX)) + Math.max(...boxes.map((b) => b.maxX))) / 2;
+  const cz = (Math.min(...boxes.map((b) => b.minZ)) + Math.max(...boxes.map((b) => b.maxZ))) / 2;
   const cy = Math.min(1.2, height / 3);
   // Free part of the view in normalised coordinates (-1 left edge, 1 right edge), without the overlays.
   const xMin = -1 + 2 * insetLeft + pad;
@@ -221,47 +273,126 @@ export function frameBox(box, {
   const yMax = 1 - pad;
   const sin = Math.sin(elevation);
   const cos = Math.cos(elevation);
-  const corners = [];
-  for (const x of [box.minX - margin, box.maxX + margin]) {
-    for (const z of [box.minZ - margin, box.maxZ + margin]) {
-      for (const y of [0, height]) corners.push([x, y, z]);
+  const sa = Math.sin(azimuth);
+  const ca = Math.cos(azimuth);
+  // Camera frame: it sits at target + distance * back, looks along -back; right and up span the screen.
+  const back = [sa * cos, sin, ca * cos];
+  const right = [ca, 0, -sa];
+  const upv = [-sa * sin, cos, -ca * sin];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const boxCorners = boxes.map((b) => {
+    const pts = [];
+    for (const x of [b.minX - margin, b.maxX + margin]) {
+      for (const z of [b.minZ - margin, b.maxZ + margin]) {
+        for (const y of [0, b.height ?? 3]) pts.push([x, y, z]);
+      }
     }
-  }
-  // The camera sits at target + distance * (0, sin, cos), looks along (0, -sin, -cos), and its up is (0, cos, -sin).
+    return pts;
+  });
+  // How far the projected boxes must move horizontally (right > 0, left < 0) to clear partial-height overlays.
+  const overlayPush = (projBoxes) => {
+    let pushRight = 0;
+    let pushLeft = 0;
+    for (const ov of overlays) {
+      const oy0 = ov.y0 - pad;
+      const oy1 = ov.y1 + pad;
+      const checkX = (minX, maxX) => {
+        if (ov.side === 'right') {
+          const ox0 = ov.x0 - pad;
+          if (maxX > ox0) pushLeft = Math.max(pushLeft, maxX - ox0);
+        } else {
+          const ox1 = ov.x1 + pad;
+          if (minX < ox1) pushRight = Math.max(pushRight, ox1 - minX);
+        }
+      };
+      for (const pts of projBoxes) {
+        for (const [sx, sy] of pts) {
+          if (sy >= oy0 && sy <= oy1) checkX(sx, sx);
+        }
+        for (const [ia, ib] of BOX_EDGES) {
+          const [ax, ay] = pts[ia];
+          const [bx, by] = pts[ib];
+          if (Math.max(ay, by) < oy0 || Math.min(ay, by) > oy1) continue;
+          const dy = by - ay;
+          if (Math.abs(dy) < 1e-9) {
+            checkX(Math.min(ax, bx), Math.max(ax, bx));
+          } else {
+            let t0 = (oy0 - ay) / dy;
+            let t1 = (oy1 - ay) / dy;
+            if (t0 > t1) [t0, t1] = [t1, t0];
+            t0 = Math.max(0, t0);
+            t1 = Math.min(1, t1);
+            if (t0 <= t1) {
+              const xa = ax + t0 * (bx - ax);
+              const xb = ax + t1 * (bx - ax);
+              checkX(Math.min(xa, xb), Math.max(xa, xb));
+            }
+          }
+        }
+      }
+    }
+    return { pushRight, pushLeft };
+  };
   // Where the corners fall on screen for a camera at `p`; null if one is behind it.
   const project = (p) => {
-    const out = { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity, depth: 0 };
-    for (const [x, y, z] of corners) {
-      const dx = x - p.x;
-      const dy = y - p.y;
-      const dz = z - p.z;
-      const along = dy * -sin + dz * -cos; // along the view direction
-      if (along < 0.1) return null;
-      const up = dy * cos - dz * sin;
-      out.x0 = Math.min(out.x0, dx / along / tanH);
-      out.x1 = Math.max(out.x1, dx / along / tanH);
-      out.y0 = Math.min(out.y0, up / along / tanV);
-      out.y1 = Math.max(out.y1, up / along / tanV);
-      out.depth += along / corners.length;
+    const out = { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity, depth: 0, boxes: [] };
+    let count = 0;
+    for (const pts of boxCorners) {
+      const projPts = [];
+      for (const [x, y, z] of pts) {
+        const d = [x - p.x, y - p.y, z - p.z];
+        const along = -dot(d, back); // along the view direction
+        if (along < 0.1) return null;
+        const sx = dot(d, right) / along / tanH;
+        const sy = dot(d, upv) / along / tanV;
+        out.x0 = Math.min(out.x0, sx);
+        out.x1 = Math.max(out.x1, sx);
+        out.y0 = Math.min(out.y0, sy);
+        out.y1 = Math.max(out.y1, sy);
+        out.depth += along;
+        count += 1;
+        projPts.push([sx, sy]);
+      }
+      out.boxes.push(projPts);
     }
+    out.depth /= count;
     return out;
   };
   // For a distance, slide the camera sideways and up/down (keeping its direction) until the corners
-  // are centred in the free area; returns the camera position if they fit, else null.
+  // are centred in the free area (and clear of partial overlays); returns the camera position if they fit, else null.
   const place = (distance) => {
-    const p = { x: cx, y: cy + distance * sin, z: cz + distance * cos };
-    for (let i = 0; i < 12; i += 1) {
+    const p = { x: cx + distance * back[0], y: cy + distance * back[1], z: cz + distance * back[2] };
+    const steps = overlays.length ? 16 : 12;
+    for (let i = 0; i < steps; i += 1) {
       const view = project(p);
       if (!view) return null;
-      const dx = ((view.x0 + view.x1) / 2 - (xMin + xMax) / 2) * view.depth * tanH;
-      const du = ((view.y0 + view.y1) / 2 - (yMin + yMax) / 2) * view.depth * tanV;
-      p.x += dx;
-      // Moving the camera up (its up vector) is moving it by (0, cos, -sin).
-      p.y += du * cos;
-      p.z -= du * sin;
+      let dr;
+      if (overlays.length) {
+        const { pushRight, pushLeft } = overlayPush(view.boxes);
+        const centerShift = (xMin + xMax) / 2 - (view.x0 + view.x1) / 2;
+        const minShift = Math.max(xMin - view.x0, pushRight);
+        const maxShift = Math.min(xMax - view.x1, -pushLeft);
+        const shiftX = minShift <= maxShift
+          ? Math.max(minShift, Math.min(maxShift, centerShift))
+          : (minShift + maxShift) / 2;
+        dr = -shiftX * view.depth * tanH;
+      } else {
+        dr = ((view.x0 + view.x1) / 2 - (xMin + xMax) / 2) * view.depth * tanH;
+      }
+      const du = (alignTop ? view.y1 - yMax : (view.y0 + view.y1) / 2 - (yMin + yMax) / 2) * view.depth * tanV;
+      p.x += dr * right[0] + du * upv[0];
+      p.y += dr * right[1] + du * upv[1];
+      p.z += dr * right[2] + du * upv[2];
     }
     const view = project(p);
-    return view && view.x1 - view.x0 <= xMax - xMin && view.y1 - view.y0 <= yMax - yMin ? p : null;
+    if (!view) return null;
+    if (overlays.length) {
+      const { pushRight, pushLeft } = overlayPush(view.boxes);
+      return view.x0 >= xMin - 1e-3 && view.x1 <= xMax + 1e-3
+        && view.y0 >= yMin - 1e-3 && view.y1 <= yMax + 1e-3
+        && pushRight <= 1e-3 && pushLeft <= 1e-3 ? p : null;
+    }
+    return view.x1 - view.x0 <= xMax - xMin && view.y1 - view.y0 <= yMax - yMin ? p : null;
   };
   let lo = 0.5;
   let hi = 2000;
@@ -270,15 +401,18 @@ export function frameBox(box, {
     if (place(mid)) hi = mid;
     else lo = mid;
   }
-  const position = place(hi) ?? { x: cx, y: cy + hi * sin, z: cz + hi * cos };
-  // The target is where the camera looks at ground level of the box centre, `hi` away along the view.
-  const target = { x: position.x, y: position.y - hi * sin, z: position.z - hi * cos };
+  const position = place(hi) ?? { x: cx + hi * back[0], y: cy + hi * back[1], z: cz + hi * back[2] };
+  // The target is where the view axis meets the floor (y = 0), so orbit controls that keep their
+  // target on the floor do not tilt the view.
+  const reach = back[1] > 1e-6 ? position.y / back[1] : hi;
+  const target = { x: position.x - reach * back[0], y: position.y - reach * back[1], z: position.z - reach * back[2] };
   return { target, distance: hi, position };
 }
 
 /**
  * Fractions of the view width covered by overlays on each side: `rects` are {x0, x1} in pixels
  * relative to the view of width `width`; one in the left half counts as left, the rest as right.
+ * A rect wider than half the view is a bar across it (the HUD on a phone), not a side: it is ignored.
  * Each side is capped at `max`.
  */
 export function viewInsets(rects, width, max = 0.45) {
@@ -286,11 +420,118 @@ export function viewInsets(rects, width, max = 0.45) {
   let right = 0;
   if (width > 0) {
     for (const r of rects) {
+      if (r.x1 - r.x0 > width / 2) continue;
       if ((r.x0 + r.x1) / 2 < width / 2) left = Math.max(left, r.x1 / width);
       else right = Math.max(right, (width - r.x0) / width);
     }
   }
   return { left: Math.min(max, Math.max(0, left)), right: Math.min(max, Math.max(0, right)) };
+}
+
+/**
+ * Like viewInsets, but keeps partial-height corner overlays (e.g. a top-left HUD that leaves the
+ * bottom half open) as 2D NDC rects in `overlays` instead of reserving a full-height strip.
+ * Full-height side panels (>= 75 % of `height`) still go into `left` / `right`.
+ */
+export function viewAvoid(rects, width, height, max = 0.45) {
+  let left = 0;
+  let right = 0;
+  const overlays = [];
+  if (width > 0 && height > 0) {
+    for (const r of rects) {
+      if (r.x1 - r.x0 > width / 2) continue;
+      const isLeft = (r.x0 + r.x1) / 2 < width / 2;
+      const fullHeight = !Number.isFinite(r.y0) || !Number.isFinite(r.y1) || (r.y1 - r.y0) >= height * 0.75;
+      if (fullHeight) {
+        if (isLeft) left = Math.max(left, r.x1 / width);
+        else right = Math.max(right, (width - r.x0) / width);
+      } else {
+        const y0 = 1 - 2 * Math.min(1, Math.max(0, r.y1 / height));
+        const y1 = 1 - 2 * Math.min(1, Math.max(0, r.y0 / height));
+        if (isLeft) {
+          const frac = Math.min(max, Math.max(0, r.x1 / width));
+          overlays.push({ side: 'left', x0: -1, x1: -1 + 2 * frac, y0, y1 });
+        } else {
+          const frac = Math.min(max, Math.max(0, (width - r.x0) / width));
+          overlays.push({ side: 'right', x0: 1 - 2 * frac, x1: 1, y0, y1 });
+        }
+      }
+    }
+  }
+  return { left: Math.min(max, Math.max(0, left)), right: Math.min(max, Math.max(0, right)), overlays };
+}
+
+/** Event kinds an agent sends that the office shows over its head. */
+export const SIGNAL_KINDS = ['question', 'blocked', 'note'];
+
+/** Label priority for a person: pending questions and blockers beat every other label. */
+export function signalPriority(signal) {
+  if (!signal) return 20;
+  return signal.kind === 'note' ? 80 : 120;
+}
+
+/**
+ * Move a screen-space label `{x, y, w, h}` vertically so it never overlaps any rectangle in `avoid`
+ * (each `{x0, y0, x1, y1}` — e.g. projected zone signs). Prefers lifting just above the obstacle;
+ * falls back to placing below if lifting goes past `minY`. Clamps x inside `[pad, maxX - pad]`.
+ */
+export function nudgeClearOf(item, avoid = [], { gap = 6, minY = 8, maxY = Infinity, maxX = Infinity, pad = 8 } = {}) {
+  const halfW = item.w / 2;
+  const halfH = item.h / 2;
+  let x = item.x;
+  if (Number.isFinite(maxX) && maxX > item.w + pad * 2) {
+    x = Math.max(pad + halfW, Math.min(maxX - pad - halfW, x));
+  }
+  const hits = (cx, cy) => avoid.filter((r) => cx + halfW + gap > r.x0 && cx - halfW - gap < r.x1
+    && cy + halfH + gap > r.y0 && cy - halfH - gap < r.y1);
+  if (!hits(x, item.y).length) return { x, y: item.y };
+
+  // Try lifting above every obstacle it runs into, iteratively.
+  let up = item.y;
+  for (let i = 0; i < 6; i += 1) {
+    const clash = hits(x, up);
+    if (!clash.length) break;
+    up = Math.min(...clash.map((r) => r.y0)) - gap - halfH;
+  }
+  const upOk = up - halfH >= minY && !hits(x, up).length;
+
+  // Also try dropping below, in case lifting would leave the viewport.
+  let down = item.y;
+  for (let i = 0; i < 6; i += 1) {
+    const clash = hits(x, down);
+    if (!clash.length) break;
+    down = Math.max(...clash.map((r) => r.y1)) + gap + halfH;
+  }
+  const downOk = down + halfH <= maxY && !hits(x, down).length;
+
+  if (upOk) return { x, y: up };
+  if (downOk) return { x, y: down };
+  return { x, y: Math.max(minY + halfH, Math.min(maxY - halfH, up)) };
+}
+
+/**
+ * What each working agent is signalling, from run events ({id, run_id, at, direction, kind, message}):
+ * Map run id -> {kind, message, id}. A question or a blocked notice stays until somebody answers the
+ * run (an `in` event after it); a note shows for `noteMs` after it was sent. The latest question or
+ * blocked notice wins.
+ */
+export function signalsOf(events, now, { noteMs = 20000 } = {}) {
+  const signals = new Map();
+  const sorted = (Array.isArray(events) ? events : []).slice().sort((a, b) => a.id - b.id);
+  for (const event of sorted) {
+    if (event.direction === 'in') {
+      signals.delete(event.run_id);
+      continue;
+    }
+    if (event.direction !== 'out' || !SIGNAL_KINDS.includes(event.kind)) continue;
+    if (event.kind === 'note') {
+      // A note is brief and never hides a question or a blocked notice still waiting for an answer.
+      const pending = signals.get(event.run_id);
+      if (!(now - parseTime(event.at) < noteMs) || (pending && pending.kind !== 'note')) continue;
+    }
+    signals.set(event.run_id, { kind: event.kind, message: String(event.message ?? ''), id: event.id });
+  }
+  return signals;
 }
 
 /** What the camera shows at load and while nothing moved it: the busy zones if someone works, else the whole room. */
@@ -337,22 +578,8 @@ export function planZones({ runs = [], routines = [], sticky = [], max = 12 } = 
   return { zones: chosen.map((key) => ({ key, name: names.get(key) })), hidden: keys.length - chosen.length };
 }
 
-/**
- * How far above its anchor (screen pixels) a bubble of height `h` hangs so that it does not cover a
- * sign: `anchorY` is the screen y of the anchor, `x`/`w` the bubble's horizontal span, `sign` the
- * sign's screen rect {x0, x1, y0, y1} (or null). Starts at `base`; if the bubble would overlap the
- * sign it is lowered (down to `min`, over the person's head) until it is `gap` below the sign.
- */
-export function bubbleLift({ anchorY, x, w, h, sign, base = 8, min = -24, gap = 4 }) {
-  if (!sign || x + w / 2 <= sign.x0 || x - w / 2 >= sign.x1) return base;
-  const top = anchorY - base - h;
-  const bottom = anchorY - base;
-  if (bottom <= sign.y0 - gap || top >= sign.y1 + gap) return base;
-  return Math.max(min, Math.min(base, anchorY - h - sign.y1 - gap));
-}
-
 /** Smallest room: the wall furniture (calendar, whiteboard, cabinet, rack) and the executive office in the back corner need about this width. */
-export const ROOM_MIN_W = 44;
+export const ROOM_MIN_W = 46;
 export const ROOM_MIN_D = 16;
 
 /**
@@ -430,17 +657,17 @@ export function fitFontSize(measure, text, maxWidth, startPx, minPx) {
  * The executive office: a glass-walled corner of the room (back right), on its own rug, with a big
  * desk. Its size in metres. The zones start in front of it (ZONES_START_Z) so nothing overlaps.
  */
-export const SUITE_W = 8;
-export const SUITE_D = 7;
+export const SUITE_W = 10;
+export const SUITE_D = 8.5;
 export const ZONES_START_Z = SUITE_D + 1.5;
 /** How many CEOs the office draws (slots at the big desk); the rest are only counted. */
 export const MAX_CEOS = 3;
 /** Offsets along the desk (z, from the middle of the suite) of each slot: the first CEO sits in the middle. */
-export const CEO_SLOT_Z = [0, 1.7, -1.7];
+export const CEO_SLOT_Z = [0, 1.9, -1.9];
 /** Suite-local x (from its west glass) of the big desk's centre; a seated CEO sits east of it and faces the office (west). */
-export const CEO_DESK_X = SUITE_W - 1.9;
-export const CEO_JACKETS = ['#1f2937', '#2b3a4d', '#3b2f2f', '#1e3a5f', '#2f3b34', '#43404f'];
-export const CEO_TIES = ['#b91c1c', '#1d4ed8', '#7c3aed', '#047857', '#b45309'];
+export const CEO_DESK_X = SUITE_W - 2.3;
+export const CEO_JACKETS = ['#3b302a', '#4a3b33', '#2f2a27', '#54463c', '#3d3a33', '#463a3f'];
+export const CEO_TIES = ['#b5523b', '#c08a3e', '#7d5a6e', '#5f7a64', '#9c4a3a'];
 
 /** "directing 3 agents", "directing 1 agent", "no agents running". */
 export function directingText(count) {

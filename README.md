@@ -2,7 +2,9 @@
 
 A standalone 3D office UI for the crewboss agent orchestrator. It shows running agents at desks, main sessions as CEOs, and tasks, routines, reports, runs, and memory around the office. The same panels remain available as a plain page when WebGL is unavailable. The UI is a static folder served by `crewboss serve`; it calls the engine's same-origin `/api/` endpoints.
 
-> Screenshot placeholder: add a capture of the 3D office here.
+![The crewboss office: agents at their desks by project, tasks on the whiteboard and the main session in the executive office](docs/office.png)
+
+An agent that asks a question or is blocked raises a hand, with a floating marker and the message in its bubble, until somebody answers it.
 
 ## Install
 

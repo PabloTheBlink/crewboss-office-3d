@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ACCESSORIES, BOARD_ASPECT, BOARD_TOP, ROOM_MIN_D, ROOM_MIN_W, ZONES_START_Z, appearanceOf, assignSeats, bubbleLift, classifyRun,
-  fitFontSize, fitPill, formatAgo, formatElapsed, frameBox, initialView, layoutLabels, layoutZones, numberRuns,
-  planZones, presentChildren, roomSize, selectPeople, viewInsets, wallLayout, zoneNameOf,
+  ACCESSORIES, BOARD_ASPECT, BOARD_TOP, ROOM_MIN_D, ROOM_MIN_W, ZONES_START_Z, appearanceOf, assignSeats, classifyRun,
+  fitFontSize, fitPill, formatAgo, formatElapsed, frameBox, initialView, layoutLabels, layoutZones, nudgeClearOf, numberRuns,
+  planZones, presentChildren, roomSize, selectPeople, signalPriority, signalsOf, viewAvoid, viewInsets, wallLayout, zoneNameOf,
   CEO_DESK_X, CEO_JACKETS, CEO_SLOT_Z, MAX_CEOS, SUITE_D, SUITE_W, ceoAgentSet, ceoLook, ceoPlacement,
   ceoHudLine, ceoLabelOf, directingText, selectCeos, wholeBox, windowZs,
 } from '../web/logic.js';
@@ -346,8 +346,97 @@ test('frameBox: the whole room takes most of the window (at least 75 % of its he
 test('viewInsets: overlays in the left half cover the left, the rest the right; each side is capped', () => {
   assert.deepEqual(viewInsets([], 1000), { left: 0, right: 0 });
   assert.deepEqual(viewInsets([{ x0: 0, x1: 250 }, { x0: 700, x1: 1000 }], 1000), { left: 0.25, right: 0.3 });
-  assert.deepEqual(viewInsets([{ x0: 0, x1: 450 }], 500), { left: 0.45, right: 0 });
+  assert.deepEqual(viewInsets([{ x0: 0, x1: 240 }], 500), { left: 0.45, right: 0 });
   assert.deepEqual(viewInsets([{ x0: 0, x1: 100 }], 0), { left: 0, right: 0 });
+  assert.deepEqual(viewInsets([{ x0: 8, x1: 382 }], 390), { left: 0, right: 0 }, 'a bar across a phone is not a side');
+});
+
+test('frameBox with an azimuth: looks from the front-left, every corner inside the free view, as close as it fits', () => {
+  const box = { minX: -16, maxX: 16, minZ: 8, maxZ: 18, height: 3.4 };
+  const fov = 45;
+  const aspect = 1600 / 900;
+  const opts = { fov, aspect, elevation: 0.7, azimuth: -0.5, margin: 0, insetLeft: 0.2, pad: 0 };
+  const f = frameBox(box, opts);
+  assert.ok(f.position.x < f.target.x && f.position.z > f.target.z && f.position.y > f.target.y, 'front-left and above');
+  // Project the corners with a camera basis built from position and target (up = world up).
+  const fw = [f.target.x - f.position.x, f.target.y - f.position.y, f.target.z - f.position.z];
+  const n = Math.hypot(...fw);
+  const F = fw.map((v) => v / n);
+  const R = [-F[2], 0, F[0]].map((v, _, a) => v / Math.hypot(a[0], a[2]));
+  const U = [R[1] * F[2] - R[2] * F[1], R[2] * F[0] - R[0] * F[2], R[0] * F[1] - R[1] * F[0]];
+  const tanV = Math.tan((fov * Math.PI) / 360);
+  const xs = [];
+  const ys = [];
+  for (const x of [box.minX, box.maxX]) for (const z of [box.minZ, box.maxZ]) for (const y of [0, box.height]) {
+    const d = [x - f.position.x, y - f.position.y, z - f.position.z];
+    const depth = d[0] * F[0] + d[1] * F[1] + d[2] * F[2];
+    xs.push((d[0] * R[0] + d[2] * R[2]) / depth / (tanV * aspect));
+    ys.push((d[0] * U[0] + d[1] * U[1] + d[2] * U[2]) / depth / tanV);
+  }
+  const x0 = Math.min(...xs);
+  const x1 = Math.max(...xs);
+  assert.ok(x0 >= -0.6 - 1e-6 && x1 <= 1 + 1e-6, `clear of the HUD: ${x0.toFixed(3)}..${x1.toFixed(3)}`);
+  assert.ok(Math.min(...ys) >= -1 - 1e-6 && Math.max(...ys) <= 1 + 1e-6);
+  assert.ok(x1 - x0 > 1.55 || Math.max(...ys) - Math.min(...ys) > 1.95, 'it fills the limiting axis');
+  assert.deepEqual(frameBox(box, { fov, aspect }), frameBox(box, { fov, aspect, azimuth: 0 }), 'azimuth 0 is the front view');
+
+  // alignTop: a wide box sits against the top of the view; the spare height is below it.
+  const office = { minX: -11, maxX: 22, minZ: 0, maxZ: 27.2, height: 5.6 };
+  const top = frameBox(office, { ...opts, alignTop: true });
+  const ndcY = (f, [x, y, z]) => {
+    const g = [f.target.x - f.position.x, f.target.y - f.position.y, f.target.z - f.position.z];
+    const m = Math.hypot(...g);
+    const Fw = g.map((v) => v / m);
+    const Rw = [-Fw[2], 0, Fw[0]].map((v, _, a) => v / Math.hypot(a[0], a[2]));
+    const Uw = [Rw[1] * Fw[2] - Rw[2] * Fw[1], Rw[2] * Fw[0] - Rw[0] * Fw[2], Rw[0] * Fw[1] - Rw[1] * Fw[0]];
+    const d = [x - f.position.x, y - f.position.y, z - f.position.z];
+    return (d[0] * Uw[0] + d[1] * Uw[1] + d[2] * Uw[2]) / (d[0] * Fw[0] + d[1] * Fw[1] + d[2] * Fw[2]) / tanV;
+  };
+  const tops = [];
+  for (const x of [office.minX, office.maxX]) for (const z of [office.minZ, office.maxZ]) for (const y of [0, office.height]) tops.push(ndcY(top, [x, y, z]));
+  assert.ok(Math.abs(Math.max(...tops) - 1) < 0.01, `top edge at the top: ${Math.max(...tops).toFixed(3)} .. ${Math.min(...tops).toFixed(3)}`);
+});
+
+test('signalsOf: a question or blocked notice waits for an answer, a note is brief', () => {
+  const now = Date.parse('2026-11-28T12:00:00Z');
+  const at = (s) => new Date(now - s * 1000).toISOString();
+  const ev = (id, run, kind, direction = 'out', ago = 5) => ({ id, run_id: run, kind, direction, at: at(ago), message: `${kind} ${id}` });
+  const s = signalsOf([
+    ev(1, 1, 'started'),
+    ev(2, 1, 'question', 'out', 600),
+    ev(3, 2, 'blocked'),
+    ev(4, 2, 'reply', 'in'),
+    ev(5, 3, 'note', 'out', 5),
+    ev(6, 4, 'note', 'out', 60),
+    ev(8, 5, 'note', 'out', 3),
+    ev(7, 5, 'question', 'out', 9),
+  ], now);
+  assert.deepEqual(s.get(1), { kind: 'question', message: 'question 2', id: 2 }, 'still waiting, however old');
+  assert.equal(s.has(2), false, 'answered');
+  assert.equal(s.get(3).kind, 'note', 'a fresh note');
+  assert.equal(s.has(4), false, 'an old note is gone');
+  assert.equal(s.get(5).kind, 'question', 'a note does not hide a pending question');
+  assert.equal(signalsOf(null, now).size, 0);
+});
+
+test('signalPriority ranks pending questions and blockers above notes and regular labels', () => {
+  assert.ok(signalPriority({ kind: 'question' }) > signalPriority({ kind: 'note' }));
+  assert.equal(signalPriority({ kind: 'blocked' }), signalPriority({ kind: 'question' }));
+  assert.ok(signalPriority({ kind: 'note' }) > signalPriority(null));
+});
+
+test('nudgeClearOf lifts a bubble above an overlapping zone sign, drops below if clipped at top, and clamps x', () => {
+  const sign = { x0: 100, y0: 200, x1: 300, y1: 240 };
+  // Clear already: stays put.
+  assert.deepEqual(nudgeClearOf({ x: 200, y: 120, w: 120, h: 40 }, [sign]), { x: 200, y: 120 });
+  // Overlaps sign: lifted above sign.y0 - gap - h/2 = 200 - 6 - 20 = 174.
+  assert.deepEqual(nudgeClearOf({ x: 200, y: 215, w: 120, h: 40 }, [sign]), { x: 200, y: 174 });
+  // Sign too close to top (minY = 60): cannot lift above, drops below sign.y1 + gap + h/2 = 100 + 6 + 20 = 126.
+  const highSign = { x0: 100, y0: 65, x1: 300, y1: 100 };
+  assert.deepEqual(nudgeClearOf({ x: 200, y: 80, w: 120, h: 40 }, [highSign], { minY: 60, maxY: 600 }), { x: 200, y: 126 });
+  // Clamps x within viewport [pad + w/2, maxX - pad - w/2].
+  assert.deepEqual(nudgeClearOf({ x: 380, y: 300, w: 120, h: 40 }, [], { maxX: 390, pad: 8 }), { x: 322, y: 300 });
+  assert.deepEqual(nudgeClearOf({ x: 10, y: 300, w: 120, h: 40 }, [], { maxX: 390, pad: 8 }), { x: 68, y: 300 });
 });
 
 test('initialView: the busy zones if somebody works, the whole room otherwise', () => {
@@ -398,24 +487,6 @@ test('planZones: over the cap, zones with people win, the rest go alphabetically
   assert.deepEqual(plan.zones.map((z) => z.key), ['a', 'b', 'e']);
   assert.equal(plan.hidden, 2);
   assert.deepEqual(planZones({ runs, max: 5 }).zones.map((z) => z.key), ['a', 'b', 'c', 'd', 'e']);
-});
-
-test('bubbleLift: a bubble that would cover the zone sign is lowered below it; otherwise it keeps its place', () => {
-  const sign = { x0: 100, x1: 400, y0: 100, y1: 140 };
-  const base = { x: 250, w: 150, h: 72 };
-  // Anchor at y=200: the bubble would span 120..192, right over the sign (100..140): lowered.
-  const lift = bubbleLift({ ...base, anchorY: 200, sign });
-  assert.equal(lift, 200 - 72 - 140 - 4, 'its top edge ends 4 px under the sign');
-  assert.equal(lift, -16);
-  const top = 200 - lift - 72;
-  assert.ok(top >= sign.y1 + 4);
-  // Anchor far below the sign: nothing to avoid.
-  assert.equal(bubbleLift({ ...base, anchorY: 400, sign }), 8);
-  // Beside the sign horizontally: nothing to avoid.
-  assert.equal(bubbleLift({ ...base, x: 600, anchorY: 200, sign }), 8);
-  assert.equal(bubbleLift({ ...base, anchorY: 200, sign: null }), 8);
-  // Never lowered past `min` (over the head): then it still overlaps and layoutLabels hides it.
-  assert.equal(bubbleLift({ ...base, anchorY: 150, sign }), -24);
 });
 
 test('office.js loads as a module without a browser', async () => {
@@ -577,4 +648,49 @@ test('ceoLabelOf and selectCeos: the label is what is shown; a socket address ne
   const line = ceoHudLine(ceos[0]);
   assert.equal(line, 'CEO · Workspace·61164 · busy · directing 2 agents');
   assert.ok(!line.includes('/tmp'));
+});
+
+test('viewAvoid keeps partial-height HUD cards as 2D overlays while full-height panels stay side insets', () => {
+  const hud = { x0: 6, y0: 6, x1: 274, y1: 454 };
+  const panel = { x0: 1200, y0: 0, x1: 1600, y1: 900 };
+  const res = viewAvoid([hud, panel], 1600, 900);
+  assert.equal(res.left, 0);
+  assert.equal(res.right, 0.25);
+  assert.equal(res.overlays.length, 1);
+  assert.equal(res.overlays[0].side, 'left');
+  assert.ok(Math.abs(res.overlays[0].x1 - (-1 + 2 * (274 / 1600))) < 1e-9);
+  assert.ok(res.overlays[0].y0 < 0.05 && res.overlays[0].y1 > 0.95);
+  // A phone top bar is ignored.
+  assert.deepEqual(viewAvoid([{ x0: 8, y0: 8, x1: 382, y1: 60 }], 390, 844), { left: 0, right: 0, overlays: [] });
+});
+
+test('frameBox with partial-height left overlay keeps upper boxes clear while letting the foreground fill bottom-left', () => {
+  const hud = viewAvoid([{ x0: 6, y0: 6, x1: 274, y1: 454 }], 1600, 900);
+  const boxes = [
+    { minX: -12.9, maxX: 13, minZ: 0, maxZ: 1.2, height: 5.6 },
+    { minX: 13, maxX: 23, minZ: 0, maxZ: 8.5, height: 4.5 },
+    { minX: -6, maxX: 4, minZ: 10, maxZ: 15.6, height: 2.6 },
+    { minX: -6, maxX: 4, minZ: 17.1, maxZ: 22.7, height: 2.6 },
+  ];
+  const opts = { fov: 45, aspect: 1600 / 900, elevation: 0.66, azimuth: 0.08, margin: 0.2, pad: 0.02 };
+  const fullStrip = frameBox(boxes, { ...opts, insetLeft: 274 / 1600 });
+  const cornerAware = frameBox(boxes, { ...opts, overlays: hud.overlays });
+  assert.ok(cornerAware.distance < fullStrip.distance, 'corner-aware framing zooms closer than a full-height strip');
+  // Every corner inside the HUD vertical band stays to the right of the HUD.
+  const ov = hud.overlays[0];
+  const fw = [cornerAware.target.x - cornerAware.position.x, cornerAware.target.y - cornerAware.position.y, cornerAware.target.z - cornerAware.position.z];
+  const n = Math.hypot(...fw);
+  const F = fw.map((v) => v / n);
+  const R = [-F[2], 0, F[0]].map((v, _, a) => v / Math.hypot(a[0], a[2]));
+  const U = [R[1] * F[2] - R[2] * F[1], R[2] * F[0] - R[0] * F[2], R[0] * F[1] - R[1] * F[0]];
+  const tanV = Math.tan((opts.fov * Math.PI) / 360);
+  for (const b of boxes) {
+    for (const x of [b.minX, b.maxX]) for (const z of [b.minZ, b.maxZ]) for (const y of [0, b.height]) {
+      const d = [x - cornerAware.position.x, y - cornerAware.position.y, z - cornerAware.position.z];
+      const depth = d[0] * F[0] + d[1] * F[1] + d[2] * F[2];
+      const sx = (d[0] * R[0] + d[2] * R[2]) / depth / (tanV * opts.aspect);
+      const sy = (d[0] * U[0] + d[1] * U[1] + d[2] * U[2]) / depth / tanV;
+      if (sy >= ov.y0 && sy <= ov.y1) assert.ok(sx >= ov.x1 - 1e-3, `corner clear of HUD: sx=${sx.toFixed(3)} sy=${sy.toFixed(3)}`);
+    }
+  }
 });

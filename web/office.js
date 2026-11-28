@@ -12,9 +12,9 @@
  */
 import {
   BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, ZONES_START_Z, assignSeats, appearanceOf,
-  bubbleLift, ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, fitFontSize, fitPill, formatElapsed, frameBox, hashOf,
-  initialView, layoutLabels, layoutZones, parseTime, planZones, presentChildren, roomSize, selectCeos, selectPeople,
-  viewInsets, wallLayout, wholeBox, windowZs, zoneNameOf,
+  ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, fitFontSize, fitPill, formatElapsed, frameBox, hashOf,
+  briefPulse, initialView, layoutLabels, layoutZones, nudgeClearOf, parseTime, planZones, presentChildren, roomSize, selectCeos, selectPeople,
+  signalPriority, signalsOf, viewAvoid, wallLayout, wholeBox, windowZs, zoneNameOf,
 } from './logic.js';
 
 const THREE_URL = './vendor/three.module.js';
@@ -30,17 +30,36 @@ const ZONE_HEAD = 1.4;
 const ZONE_ROW_D = 3.6;
 const ZONE_SIGN = { w: ZONE_W - 1.8, h: 1.2, y: 1.1 };
 const HUD_KEY = 'crewboss.office.hud';
+/** The framed views look at the room three-quarters on, from the front-right and above so the CEO office sits close and the back wall stays clear of the HUD. */
+const VIEW_ANGLE = { elevation: 0.66, azimuth: 0.08, alignTop: false };
+/** On a portrait screen the camera turns so the long side of the room runs up the screen. */
+const VIEW_ANGLE_PORTRAIT = { elevation: 0.95, azimuth: 0, alignTop: true };
+const FLOOR_APRON = 60;
+/** Height (person-local) of the gem that floats above the raised hand of an agent who signals. */
+const MARK_Y = 2.42;
 const BOARD = { x: 2, y: BOARD_TOP - 2.15, w: 18.8, h: 4.3 }; // placeWall sets the real size (wallLayout)
 const CALENDAR = { x: -17, y: 2.5, w: 9, h: 3.6 };
 const POSTIT = 0.9;
 const COLUMNS = [['open', 'Open'], ['in_progress', 'In progress'], ['done', 'Done']];
-const PRIORITY_COLORS = { high: '#ff9eb5', medium: '#ffe680', low: '#c3f0b4' };
+const PRIORITY_COLORS = { high: '#efb39c', medium: '#f1d89a', low: '#cfd8a8' };
 const PRIORITY_RANK = { high: 0, medium: 1, low: 2 };
-/** Indicator colours by run status. */
-const STATUS_COLORS = { running: '#3b82f6', ok: '#22c55e', issues: '#f59e0b', error: '#ef4444', skipped: '#9ca3af' };
+/**
+ * The scene is warm monochrome (cream, sand, oak, umber); only these status colours are saturated.
+ * Indicator colours by run status.
+ */
+const STATUS_COLORS = { running: '#3b82f6', ok: '#22c55e', issues: '#f59e0b', error: '#ef4444', skipped: '#a8a095' };
 const STATUS_TEXT = { running: 'working', ok: 'done', issues: 'issues', error: 'error', skipped: 'skipped' };
-const CARPETS = ['#7f9cc0', '#8fb59a', '#c79a8a', '#b5a1c9', '#c9b27f', '#7fb5b8', '#b88fa3', '#9aa5b5'];
-const CODE_COLORS = ['#7dd3fc', '#86efac', '#fda4af', '#fde68a', '#c4b5fd'];
+/** What an agent signals (run events), the status colour it borrows, and its accessible text ink on cream paper. */
+const SIGNAL_STYLE = {
+  question: { color: STATUS_COLORS.issues, ink: '#9a4f00', mark: '?', text: 'asks' },
+  blocked: { color: STATUS_COLORS.error, ink: '#b91c1c', mark: '!', text: 'blocked' },
+  note: { color: '#8a7a68', ink: '#6f6357', mark: '…', text: 'note' },
+};
+const PALETTE = {
+  sky: '#efe7db', ink: '#2b241f', inkSoft: '#6f6357', paper: '#fbf7f0', line: '#d9cdbd',
+};
+const CARPETS = ['#dcc9ad', '#d2b59c', '#c9c2a6', '#cdb9a6', '#d8c19c', '#c5b9a9', '#d3ad97', '#c8bd9b'];
+const CODE_COLORS = ['#f2c48d', '#e7a98d', '#d8d0a8', '#c9b8a6', '#9fb7a4'];
 
 function truncate(text, max) {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -234,10 +253,12 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   } catch {
     // storage unavailable: start expanded
   }
-  setHudCollapsed(hudSaved === '1', false);
+  // Without a saved choice, a phone starts with the HUD folded so the office is visible.
+  setHudCollapsed(hudSaved === null ? (window.matchMedia?.('(max-width: 640px)').matches ?? false) : hudSaved === '1', false);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color('#1b2230');
+  scene.background = new THREE.Color(PALETTE.sky);
+  scene.fog = new THREE.Fog(PALETTE.sky, 70, 160);
   const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 400);
   camera.position.set(0, 24, 30);
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -276,7 +297,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     material.dispose();
     disposables.delete(material);
   };
-  const std = (color, extra = {}) => keep(new THREE.MeshStandardMaterial({ color, roughness: 0.8, ...extra }));
+  // Low-poly: flat-shaded facets, matte everywhere.
+  const std = (color, extra = {}) => keep(new THREE.MeshStandardMaterial({ color, roughness: 0.85, flatShading: true, ...extra }));
   const mesh = (geometry, material, { shadow = true, receive = true } = {}) => {
     const m = new THREE.Mesh(geometry, material);
     m.castShadow = shadow;
@@ -288,6 +310,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     m.raycast = () => {};
     return m;
   };
+  const plants = []; // every plant, swayed gently by the animation loop
 
   /** A canvas texture; draw on `ctx`, then set `texture.needsUpdate = true`. */
   function canvasTexture(width, height, { repeat = false } = {}) {
@@ -308,19 +331,19 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const c = canvasTexture(size, size, { repeat: true });
     const r = rng(7);
     const { ctx } = c;
-    ctx.fillStyle = '#3a3128';
+    ctx.fillStyle = '#b39878';
     ctx.fillRect(0, 0, size, size);
-    const rows = 24;
+    const rows = 16;
     const h = size / rows;
     for (let row = 0; row < rows; row += 1) {
       let x = -r() * 300;
       while (x < size) {
-        const w = 256 + r() * 300;
-        ctx.fillStyle = `hsl(${28 + r() * 8} ${13 + r() * 8}% ${36 + r() * 9}%)`;
-        ctx.fillRect(x, row * h + 1, w - 2, h - 2);
-        for (let k = 0; k < 4; k += 1) {
+        const w = 300 + r() * 340;
+        ctx.fillStyle = `hsl(${30 + r() * 6} ${26 + r() * 8}% ${66 + r() * 6}%)`;
+        ctx.fillRect(x, row * h + 1.5, w - 3, h - 3);
+        for (let k = 0; k < 3; k += 1) {
           const y = row * h + 4 + r() * (h - 8);
-          ctx.strokeStyle = `rgba(45,32,20,${0.05 + r() * 0.07})`;
+          ctx.strokeStyle = `rgba(120,85,50,${0.04 + r() * 0.05})`;
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(x, y);
@@ -337,10 +360,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   function paintTexture() {
     const c = canvasTexture(256, 256, { repeat: true });
     const r = rng(11);
-    c.ctx.fillStyle = '#ece5d6';
+    c.ctx.fillStyle = '#f1e8da';
     c.ctx.fillRect(0, 0, 256, 256);
-    for (let i = 0; i < 1800; i += 1) {
-      c.ctx.fillStyle = `rgba(${r() > 0.5 ? '255,255,255' : '120,100,70'},0.05)`;
+    for (let i = 0; i < 900; i += 1) {
+      c.ctx.fillStyle = `rgba(${r() > 0.5 ? '255,255,255' : '150,120,90'},0.035)`;
       c.ctx.fillRect(r() * 256, r() * 256, 2, 2);
     }
     c.texture.needsUpdate = true;
@@ -350,10 +373,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   function carpetTexture() {
     const c = canvasTexture(128, 128, { repeat: true });
     const r = rng(23);
-    c.ctx.fillStyle = '#e8e8e8';
+    c.ctx.fillStyle = '#f2f2f2';
     c.ctx.fillRect(0, 0, 128, 128);
-    for (let i = 0; i < 2600; i += 1) {
-      const v = 200 + Math.floor(r() * 55);
+    for (let i = 0; i < 1600; i += 1) {
+      const v = 228 + Math.floor(r() * 27);
       c.ctx.fillStyle = `rgb(${v},${v},${v})`;
       c.ctx.fillRect(r() * 128, r() * 128, 2, 2);
     }
@@ -364,10 +387,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   function deskWoodTexture() {
     const c = canvasTexture(256, 256, { repeat: true });
     const r = rng(31);
-    c.ctx.fillStyle = '#d2a979';
+    c.ctx.fillStyle = '#dcbf98';
     c.ctx.fillRect(0, 0, 256, 256);
-    for (let i = 0; i < 40; i += 1) {
-      c.ctx.strokeStyle = `rgba(110,70,30,${0.07 + r() * 0.1})`;
+    for (let i = 0; i < 30; i += 1) {
+      c.ctx.strokeStyle = `rgba(130,90,50,${0.05 + r() * 0.07})`;
       c.ctx.lineWidth = 1 + r() * 1.5;
       const y = r() * 256;
       c.ctx.beginPath();
@@ -383,9 +406,9 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const c = canvasTexture(256, 384);
     const { ctx } = c;
     const g = ctx.createLinearGradient(0, 0, 0, 384);
-    g.addColorStop(0, '#5ea6f5');
-    g.addColorStop(0.7, '#cfe8ff');
-    g.addColorStop(1, '#eaf6ff');
+    g.addColorStop(0, '#e9b994');
+    g.addColorStop(0.65, '#f6dcc0');
+    g.addColorStop(1, '#fbeedd');
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, 256, 384);
     const r = rng(5);
@@ -399,7 +422,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         ctx.fill();
       }
     }
-    ctx.fillStyle = '#9ccf9a';
+    ctx.fillStyle = '#c9b48f';
     ctx.beginPath();
     ctx.moveTo(0, 340);
     ctx.quadraticCurveTo(70, 300, 140, 335);
@@ -447,7 +470,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const c = canvasTexture(256, 512, { repeat: true });
     const r = rng(seed);
     const { ctx } = c;
-    ctx.fillStyle = '#0b1626';
+    ctx.fillStyle = '#2a221d';
     ctx.fillRect(0, 0, 256, 512);
     for (let y = 12; y < 512; y += 18) {
       let x = 12 + Math.floor(r() * 3) * 22;
@@ -503,14 +526,14 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     chairBack: keep(roundedSlab(0.5, 0.06, 0.46, 0.08, 0.02)),
     chairPost: keep(new THREE.CylinderGeometry(0.03, 0.03, 0.3, 8)),
     chairBase: keep(new THREE.CylinderGeometry(0.25, 0.25, 0.04, 5)),
-    torso: keep(new THREE.CapsuleGeometry(0.23, 0.36, 4, 12)),
-    vest: keep(new THREE.CapsuleGeometry(0.245, 0.2, 4, 12)),
-    neckP: keep(new THREE.CylinderGeometry(0.07, 0.08, 0.12, 10)),
-    head: keep(new THREE.SphereGeometry(0.2, 22, 16)),
-    hairCap: keep(new THREE.SphereGeometry(0.212, 22, 12, 0, Math.PI * 2, 0, Math.PI * 0.54)),
+    torso: keep(new THREE.CapsuleGeometry(0.23, 0.36, 2, 8)),
+    vest: keep(new THREE.CapsuleGeometry(0.245, 0.2, 2, 8)),
+    neckP: keep(new THREE.CylinderGeometry(0.07, 0.08, 0.12, 7)),
+    head: keep(new THREE.IcosahedronGeometry(0.2, 1)),
+    hairCap: keep(new THREE.SphereGeometry(0.214, 10, 5, 0, Math.PI * 2, 0, Math.PI * 0.54)),
     hairLong: keep(new THREE.BoxGeometry(0.4, 0.44, 0.13)),
-    hairBun: keep(new THREE.SphereGeometry(0.09, 10, 8)),
-    hairCurl: keep(new THREE.SphereGeometry(0.235, 14, 10)),
+    hairBun: keep(new THREE.IcosahedronGeometry(0.09, 0)),
+    hairCurl: keep(new THREE.IcosahedronGeometry(0.235, 1)),
     eye: keep(new THREE.SphereGeometry(0.026, 8, 6)),
     glass: keep(new THREE.TorusGeometry(0.045, 0.008, 6, 16)),
     band: keep(new THREE.TorusGeometry(0.205, 0.022, 8, 24)),
@@ -525,8 +548,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     halo: keep(new THREE.RingGeometry(0.55, 0.72, 40)),
     postit: keep(new THREE.PlaneGeometry(POSTIT, POSTIT)),
     indicator: keep(new THREE.SphereGeometry(0.13, 12, 8)),
-    pot: keep(new THREE.CylinderGeometry(0.3, 0.22, 0.42, 14)),
-    leaf: keep(new THREE.SphereGeometry(0.2, 8, 6)),
+    pot: keep(new THREE.CylinderGeometry(0.3, 0.22, 0.42, 8)),
+    leaf: keep(new THREE.IcosahedronGeometry(0.2, 0)),
+    mark: keep(new THREE.OctahedronGeometry(0.26, 0)),
+    signalRing: keep(new THREE.RingGeometry(0.62, 0.84, 36)),
+    mote: keep(new THREE.BufferGeometry()),
     lampPole: keep(new THREE.CylinderGeometry(0.025, 0.025, 1.5, 8)),
     lampBase: keep(new THREE.CylinderGeometry(0.22, 0.24, 0.04, 16)),
     lampShade: keep(new THREE.CylinderGeometry(0.16, 0.3, 0.34, 18, 1, true)),
@@ -536,42 +562,50 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   };
   const floorTex = woodFloorTexture();
   const mat = {
-    floor: keep(new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.62, metalness: 0.0 })),
+    floor: keep(new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.75, metalness: 0.0 })),
     wall: keep(new THREE.MeshStandardMaterial({ map: paintTexture(), roughness: 0.95 })),
-    skirting: std('#fbf8f1', { roughness: 0.5 }),
-    deskTop: keep(new THREE.MeshStandardMaterial({ map: deskWoodTexture(), roughness: 0.55 })),
-    metal: std('#9aa3af', { metalness: 0.6, roughness: 0.35 }),
-    dark: std('#161b26', { roughness: 0.5 }),
-    screenOff: std('#0a0f18', { roughness: 0.15, metalness: 0.5 }),
-    keyboard: std('#2a303b', { roughness: 0.6 }),
-    mug: std('#f5f5f4', { roughness: 0.3 }),
-    chair: std('#2f3a4a', { roughness: 0.9 }),
-    pants: std('#2b3445', { roughness: 0.85 }),
-    shoe: std('#1b1b1f', { roughness: 0.6 }),
-    eye: std('#15151a', { roughness: 0.4 }),
-    frame: std('#9ca3af', { metalness: 0.3 }),
-    pot: std('#e8e2d6', { roughness: 0.7 }),
-    leaf: std('#3f8f55', { roughness: 0.8 }),
-    divider: std('#5b6b7d', { roughness: 0.95 }),
-    trim: std('#3a2a1c', { roughness: 0.6 }),
-    lampShade: keep(new THREE.MeshBasicMaterial({ color: '#ffd89a', side: THREE.DoubleSide })),
+    skirting: std('#e4d6c2'),
+    deskTop: keep(new THREE.MeshStandardMaterial({ map: deskWoodTexture(), roughness: 0.7 })),
+    metal: std('#b3a796', { metalness: 0.15, roughness: 0.6 }),
+    dark: std('#3a322c', { roughness: 0.7 }),
+    screenOff: std('#2e2723', { roughness: 0.4, metalness: 0.1 }),
+    keyboard: std('#5a4f46'),
+    mug: std('#f6efe4'),
+    chair: std('#6e5d50'),
+    pants: std('#4d4239'),
+    shoe: std('#2f2823'),
+    eye: std('#2b241f', { roughness: 0.5 }),
+    frame: std('#c9b9a3'),
+    pot: std('#c98d6c'),
+    leaf: std('#8b9a66'),
+    divider: std('#cdbba3'),
+    trim: std('#9c7f62'),
+    lampShade: keep(new THREE.MeshBasicMaterial({ color: '#f8e2bd', side: THREE.DoubleSide })),
     bulb: keep(new THREE.MeshBasicMaterial({ color: '#fff3d1' })),
-    glass: keep(new THREE.MeshBasicMaterial({ map: skyTexture() })),
-    suiteFloor: std('#3d4655', { roughness: 0.9 }),
-    suiteRug: std('#6b1f2e', { roughness: 0.95 }),
-    suiteRugEdge: std('#c9a24b', { roughness: 0.6 }),
+    glass: keep(new THREE.MeshBasicMaterial({ map: skyTexture(), fog: false })),
+    suiteFloor: std('#d9c8b0'),
+    suiteRug: std('#a8664c'),
+    suiteRugEdge: std('#d8b07c'),
     glassPane: keep(new THREE.MeshStandardMaterial({
-      color: '#bfe3f5', transparent: true, opacity: 0.16, roughness: 0.08, metalness: 0.1, depthWrite: false, side: THREE.DoubleSide,
+      color: '#fff6ea', transparent: true, opacity: 0.22, roughness: 0.1, metalness: 0, depthWrite: false, side: THREE.DoubleSide,
     })),
-    halo: keep(new THREE.MeshBasicMaterial({ color: '#fbbf24', transparent: true, opacity: 0.7, depthWrite: false, side: THREE.DoubleSide })),
-    windowFrame: std('#f4f1ea', { roughness: 0.5 }),
-    beam: keep(new THREE.MeshBasicMaterial({ map: beamTexture(), transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false })),
-    pool: keep(new THREE.MeshBasicMaterial({ map: glowTexture(), transparent: true, opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false })),
+    halo: keep(new THREE.MeshBasicMaterial({ color: '#f59e0b', transparent: true, opacity: 0.7, depthWrite: false, side: THREE.DoubleSide })),
+    windowFrame: std('#f4ece0'),
+    beam: keep(new THREE.MeshBasicMaterial({ map: beamTexture(), transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false })),
+    pool: keep(new THREE.MeshBasicMaterial({ map: glowTexture(), transparent: true, opacity: 0.3, blending: THREE.AdditiveBlending, depthWrite: false })),
+    mote: keep(new THREE.PointsMaterial({ color: '#fff1d6', size: 0.07, transparent: true, opacity: 0.7, depthWrite: false })),
   };
   const carpetMap = carpetTexture();
   const carpets = CARPETS.map((c) => keep(new THREE.MeshStandardMaterial({ color: c, map: carpetMap, roughness: 1 })));
   const codeTextures = [41, 42, 43].map(codeTexture);
   const screensOn = codeTextures.map((map) => keep(new THREE.MeshBasicMaterial({ map })));
+
+  const signalMaterials = Object.fromEntries(Object.entries(SIGNAL_STYLE)
+    .map(([kind, style]) => [kind, keep(new THREE.MeshBasicMaterial({ color: style.color, toneMapped: false }))]));
+  const signalHaloMaterials = Object.fromEntries(Object.entries(SIGNAL_STYLE)
+    .map(([kind, style]) => [kind, keep(new THREE.MeshBasicMaterial({
+      color: style.color, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+    }))]));
 
   const colorCache = new Map();
   /** One shared material per colour (shirts, skin, hair). */
@@ -583,21 +617,23 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const hsl = ({ h, s, l }) => `#${new THREE.Color().setHSL(h, s, l).getHexString()}`;
 
   // ---- Labels: billboards of constant size on screen ---------------------------------------------
-  const LABEL_STYLES = { bubble: [512, 160], plate: [512, 128] };
-  const BUBBLE_LIFT = 8; // pixels between the head and the tip of the bubble
+  const LABEL_STYLES = { bubble: [540, 144], plate: [280, 72] };
+  const BUBBLE_LIFT = 10; // pixels between the anchor and the tip of the bubble
+  const BUBBLE_TAIL = 0.5; // centred tail above the head / raised hand
   const labels = new Set();
 
   /** A sprite label of `px` pixels high on screen at any zoom. Style: bubble or plate. */
-  function addLabel(style, px, priority, maxDist) {
+  function addLabel(style, px, priority, maxDist, { enabled = true, avoidSigns = false } = {}) {
     const [cw, ch] = LABEL_STYLES[style];
     const c = canvasTexture(cw, ch);
     const material = keep(new THREE.SpriteMaterial({ map: c.texture, depthWrite: false, depthTest: false, transparent: true }));
     const sprite = new THREE.Sprite(material);
     sprite.renderOrder = 10;
-    // A bubble stands on its anchor point, `lift` pixels above it (updateLabels lowers it under a zone sign).
     const lift = style === 'bubble' ? BUBBLE_LIFT : 0;
-    if (style !== 'plate') sprite.center.set(0.5, -lift / px);
-    const entry = { sprite, px, priority, maxDist, aspect: cw / ch, anchored: style !== 'plate', lift, c, last: '', zoneKey: '' };
+    if (style !== 'plate') sprite.center.set(BUBBLE_TAIL, -lift / px);
+    const entry = {
+      sprite, px, priority, maxDist, aspect: cw / ch, anchored: style !== 'plate', lift, c, last: '', enabled, avoidSigns,
+    };
     const redraw = (key, draw) => {
       if (key === entry.last) return;
       entry.last = key;
@@ -605,41 +641,51 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       draw(c.ctx);
       c.texture.needsUpdate = true;
     };
-    entry.setBubble = (line1, line2, accent) => redraw(`${line1}\n${line2}\n${accent}`, (ctx) => {
-      roundRect(ctx, 6, 6, 500, 118, 22);
-      ctx.fillStyle = 'rgba(13,17,23,0.92)';
+    // `loud`: the second line is a signal (question, blocked) and takes the accent border and dark ink.
+    entry.setBubble = (line1, line2, accent, loud = false, line2Color = null) => redraw(`${line1}\n${line2}\n${accent}\n${loud}\n${line2Color ?? ''}`, (ctx) => {
+      const cardH = 110;
+      roundRect(ctx, 6, 6, cw - 12, cardH, 22);
+      ctx.fillStyle = loud ? 'rgba(255,250,240,0.98)' : 'rgba(251,247,240,0.96)';
       ctx.fill();
-      ctx.lineWidth = 5;
-      ctx.strokeStyle = accent;
+      ctx.lineWidth = loud ? 5 : 3;
+      ctx.strokeStyle = loud ? accent : 'rgba(43,36,31,0.2)';
       ctx.stroke();
+      const tail = BUBBLE_TAIL * cw;
       ctx.beginPath();
-      ctx.moveTo(232, 122);
-      ctx.lineTo(280, 122);
-      ctx.lineTo(256, 154);
+      ctx.moveTo(tail - 16, cardH + 4);
+      ctx.lineTo(tail + 16, cardH + 4);
+      ctx.lineTo(tail, ch - 6);
       ctx.closePath();
-      ctx.fillStyle = 'rgba(13,17,23,0.92)';
+      ctx.fillStyle = loud ? accent : 'rgba(251,247,240,0.96)';
+      ctx.fill();
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.arc(38, 42, 12, 0, Math.PI * 2);
       ctx.fill();
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold 46px system-ui, sans-serif';
-      ctx.fillText(wrapLines(ctx, line1, 468, 1)[0] ?? '', 24, 46);
-      ctx.fillStyle = accent;
-      ctx.font = 'bold 36px system-ui, sans-serif';
-      ctx.fillText(wrapLines(ctx, line2, 468, 1)[0] ?? '', 24, 94);
+      ctx.fillStyle = PALETTE.ink;
+      ctx.font = '600 38px system-ui, sans-serif';
+      ctx.fillText(wrapLines(ctx, line1, cw - 86, 1)[0] ?? '', 62, 42);
+      ctx.fillStyle = loud ? (line2Color ?? accent) : PALETTE.inkSoft;
+      ctx.font = `${loud ? '700 ' : ''}30px system-ui, sans-serif`;
+      ctx.fillText(wrapLines(ctx, line2, cw - 52, 1)[0] ?? '', 26, 86);
     });
     entry.setPlate = (title, subtitle) => redraw(`${title}|${subtitle}`, (ctx) => {
-      roundRect(ctx, 6, 6, 500, 116, 20);
-      ctx.fillStyle = 'rgba(13,17,23,0.9)';
+      roundRect(ctx, 4, 4, cw - 8, ch - 8, 16);
+      ctx.fillStyle = 'rgba(251,247,240,0.93)';
       ctx.fill();
-      ctx.fillStyle = '#f59e0b';
-      ctx.fillRect(6, 24, 10, 80);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(43,36,31,0.18)';
+      ctx.stroke();
+      ctx.fillStyle = PALETTE.ink;
+      ctx.save();
+      ctx.translate(30, ch / 2);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillRect(-7, -7, 14, 14);
+      ctx.restore();
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold 50px system-ui, sans-serif';
-      ctx.fillText(wrapLines(ctx, title, 450, 1)[0] ?? '', 34, 46);
-      ctx.fillStyle = '#9da7b3';
-      ctx.font = '34px system-ui, sans-serif';
-      ctx.fillText(wrapLines(ctx, subtitle, 450, 1)[0] ?? '', 34, 92);
+      ctx.font = '600 34px system-ui, sans-serif';
+      ctx.fillText(wrapLines(ctx, title, cw - 68, 1)[0] ?? '', 50, ch / 2 + 1);
     });
     labels.add(entry);
     return entry;
@@ -652,74 +698,102 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   const tmpVec = new THREE.Vector3();
   const projVec = new THREE.Vector3();
-  /** Size every label for constant pixels on screen, then hide the ones that overlap or are far. */
+  const signCorner = new THREE.Vector3();
+  /** Screen rectangles of every physical zone sign, so bubbles never overlap a zone name or count. */
+  function projectSignRects(vw, vh) {
+    const rects = [];
+    for (const zone of zones.values()) {
+      const m = zone.sign?.mesh;
+      if (!m || !m.visible) continue;
+      m.updateWorldMatrix(true, false);
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      let behind = false;
+      for (const sx of [-0.5, 0.5]) {
+        for (const sy of [-0.5, 0.5]) {
+          signCorner.set(sx, sy, 0).applyMatrix4(m.matrixWorld).project(camera);
+          if (signCorner.z > 1) behind = true;
+          const px = ((signCorner.x + 1) / 2) * vw;
+          const py = ((1 - signCorner.y) / 2) * vh;
+          x0 = Math.min(x0, px);
+          x1 = Math.max(x1, px);
+          y0 = Math.min(y0, py);
+          y1 = Math.max(y1, py);
+        }
+      }
+      if (!behind && x1 > 0 && x0 < vw && y1 > 0 && y0 < vh) rects.push({ x0, y0, x1, y1 });
+    }
+    return rects;
+  }
+  /** Size every label for constant pixels on screen, clear of zone signs, then declutter overlaps. */
   function updateLabels() {
     const vw = renderer.domElement.clientWidth;
     const vh = renderer.domElement.clientHeight;
     if (!vw || !vh) return;
     const k = (2 * Math.tan((camera.fov * Math.PI) / 360)) / vh;
+    const narrow = vw < 520;
+    const signRects = projectSignRects(vw, vh);
     const items = [];
-    // The zone signs are not labels but they win over them: screen rectangle of each one.
-    const signs = new Map();
-    for (const zone of zones.values()) {
-      let x0 = Infinity;
-      let x1 = -Infinity;
-      let y0 = Infinity;
-      let y1 = -Infinity;
-      let behind = false;
-      zone.sign.mesh.updateWorldMatrix(true, false);
-      for (const [cx, cy] of [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]) {
-        projVec.set(cx, cy, 0);
-        zone.sign.mesh.localToWorld(projVec).project(camera);
-        if (projVec.z > 1) behind = true;
-        const sx = ((projVec.x + 1) / 2) * vw;
-        const sy = ((1 - projVec.y) / 2) * vh;
-        x0 = Math.min(x0, sx);
-        x1 = Math.max(x1, sx);
-        y0 = Math.min(y0, sy);
-        y1 = Math.max(y1, sy);
-      }
-      if (!behind) signs.set(zone.key, { x0, x1, y0, y1 });
-    }
     for (const entry of labels) {
       const { sprite } = entry;
-      if (!sprite.parent) {
+      if (!sprite.parent || !entry.enabled) {
         sprite.visible = false;
         continue;
       }
       sprite.getWorldPosition(tmpVec);
       const dist = tmpVec.distanceTo(camera.position);
-      const worldH = entry.px * dist * k;
+      const px = narrow ? Math.round(entry.px * 0.84) : entry.px;
+      const worldH = px * dist * k;
       sprite.scale.set(worldH * entry.aspect, worldH, 1);
       projVec.copy(tmpVec).project(camera);
-      const w = entry.px * entry.aspect;
-      const h = entry.px;
+      const w = px * entry.aspect;
+      const h = px;
       const x = ((projVec.x + 1) / 2) * vw;
       const y = ((1 - projVec.y) / 2) * vh;
       if (dist > entry.maxDist || projVec.z > 1 || x < -w || x > vw + w || y < -h || y > vh + h) {
         sprite.visible = false;
         continue;
       }
-      if (entry.anchored) {
-        entry.lift = bubbleLift({ anchorY: y, x, w, h, sign: signs.get(entry.zoneKey) ?? null, base: BUBBLE_LIFT });
-        sprite.center.set(0.5, -entry.lift / entry.px);
+      // Furniture plates are hidden if they would clip off the viewport edge (e.g. on narrow screens).
+      if (!entry.anchored && (x - w / 2 < 4 || x + w / 2 > vw - 4 || y - h / 2 < 4 || y + h / 2 > vh - 4)) {
+        sprite.visible = false;
+        continue;
       }
-      items.push({ id: entry, x, y: entry.anchored ? y - h / 2 - entry.lift : y, w, h, priority: entry.priority });
+      let cx = x;
+      let cy = entry.anchored ? y - h / 2 - entry.lift : y;
+      if (entry.anchored) {
+        const minY = narrow ? 56 : 8;
+        const nudged = nudgeClearOf(
+          { x: cx, y: cy, w, h },
+          entry.avoidSigns ? signRects : [],
+          { gap: 8, minY, maxY: vh - 8, maxX: vw, pad: 8 },
+        );
+        cx = nudged.x;
+        cy = nudged.y;
+        sprite.center.set(0.5 - (cx - x) / w, 0.5 + (cy - y) / h);
+      } else {
+        sprite.center.set(0.5, 0.5);
+      }
+      items.push({ id: entry, x: cx, y: cy, w, h, priority: entry.priority });
     }
-    const shown = layoutLabels(items, 4, [...blockers, ...signs.values()]);
+    const shown = layoutLabels(items, 4, blockers);
     for (const item of items) item.id.sprite.visible = shown.has(item.id);
   }
 
   // ---- Lighting ------------------------------------------------------------------------------
-  scene.add(new THREE.HemisphereLight('#fff6e8', '#8a6a4a', 0.95));
-  const sun = new THREE.DirectionalLight('#fff0d4', 2.3);
+  // Soft, warm daylight: a broad sky/bounce fill, one sun for clean shadows, a cool-free front fill.
+  scene.add(new THREE.HemisphereLight('#fff7ec', '#c7a888', 1.35));
+  const sun = new THREE.DirectionalLight('#ffe9cf', 1.9);
   sun.castShadow = true;
   sun.shadow.mapSize.set(2048, 2048);
   sun.shadow.bias = -0.0004;
   sun.shadow.normalBias = 0.03;
+  sun.shadow.radius = 4;
   scene.add(sun, sun.target);
-  const fill = new THREE.DirectionalLight('#ffc98f', 0.55);
-  fill.position.set(10, 12, 40);
+  const fill = new THREE.DirectionalLight('#ffd9b0', 0.45);
+  fill.position.set(-20, 14, 40);
   scene.add(fill);
 
   // ---- The room (floor, walls, windows, light shafts) -----------------------------------------------
@@ -734,13 +808,14 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const windows = new THREE.Group();
   scene.add(floor, backWall, leftWall, rightWall, skirtBack, skirtLeft, skirtRight, windows);
   let shelf = null; // the bookshelf on the left wall, moved with it
+  let lounge = null; // the break corner, beside the zones (applyData places it)
   let wallReady = false; // the things on the back wall exist (they are placed by placeWall)
 
   // The executive office: the back-right corner of the room, closed off by low glass partitions
   // (west and front; the back and right walls are the room's), with its own rug and a big desk, where
   // the CEOs (main sessions with a presence) sit or stand. Local coordinates: x east from the west
   // glass, z from the back wall; layoutRoom keeps it against the right wall (x = room.w / 2 - SUITE_W).
-  const SUITE_GLASS_H = 2.6;
+  const SUITE_GLASS_H = 2.8;
   const suite = new THREE.Group();
   const suiteScreens = []; // per slot: the monitor screen
   const suiteChairs = []; // per slot: the chair
@@ -760,47 +835,57 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     floorPlane.scale.set(SUITE_W, SUITE_D, 1);
     floorPlane.position.set(SUITE_W / 2, 0.012, SUITE_D / 2);
     suite.add(floorPlane);
-    // Their own rug: deep red with a gold border, so the corner reads as the direction's at a glance.
+    // Their own rug: warm terracotta with a muted gold border, so the executive suite reads at a glance.
     const rugEdge = mesh(geo.plane, mat.suiteRugEdge, { shadow: false });
     rugEdge.rotation.x = -Math.PI / 2;
-    rugEdge.scale.set(SUITE_W - 1.0, SUITE_D - 1.0, 1);
+    rugEdge.scale.set(SUITE_W - 1.1, SUITE_D - 1.1, 1);
     rugEdge.position.set(SUITE_W / 2, 0.018, SUITE_D / 2);
     suite.add(rugEdge);
     const rug = mesh(geo.plane, mat.suiteRug, { shadow: false });
     rug.rotation.x = -Math.PI / 2;
-    rug.scale.set(SUITE_W - 1.3, SUITE_D - 1.3, 1);
+    rug.scale.set(SUITE_W - 1.45, SUITE_D - 1.45, 1);
     rug.position.set(SUITE_W / 2, 0.024, SUITE_D / 2);
     suite.add(rug);
-    // Glass partitions above a knee wall: towards the office (x = 0) and towards the front (z = SUITE_D).
-    part(mat.wall, 0.12, 0.7, SUITE_D, 0, 0.35, SUITE_D / 2);
-    part(mat.wall, SUITE_W, 0.7, 0.12, SUITE_W / 2, 0.35, SUITE_D);
-    part(mat.glassPane, 0.05, SUITE_GLASS_H - 0.7, SUITE_D, 0, 0.7 + (SUITE_GLASS_H - 0.7) / 2, SUITE_D / 2, { ghost: true });
-    part(mat.glassPane, SUITE_W, SUITE_GLASS_H - 0.7, 0.05, SUITE_W / 2, 0.7 + (SUITE_GLASS_H - 0.7) / 2, SUITE_D, { ghost: true });
-    for (const z of [0, SUITE_D / 2, SUITE_D]) part(mat.windowFrame, 0.12, SUITE_GLASS_H, 0.12, 0, SUITE_GLASS_H / 2, z);
-    for (const x of [SUITE_W / 3, (2 * SUITE_W) / 3, SUITE_W]) part(mat.windowFrame, 0.12, SUITE_GLASS_H, 0.12, x, SUITE_GLASS_H / 2, SUITE_D);
-    part(mat.windowFrame, 0.14, 0.12, SUITE_D, 0, SUITE_GLASS_H - 0.06, SUITE_D / 2);
-    part(mat.windowFrame, SUITE_W, 0.12, 0.14, SUITE_W / 2, SUITE_GLASS_H - 0.06, SUITE_D);
-    // The big desk, along z, with a monitor and a chair for each of the MAX_CEOS slots.
-    part(mat.deskTop, 1.4, 0.07, 5.6, CEO_DESK_X, 0.76, SUITE_D / 2, { shadow: true });
-    for (const [x, z] of [[-0.6, -2.6], [0.6, -2.6], [-0.6, 2.6], [0.6, 2.6]]) {
-      part(mat.metal, 0.06, 0.74, 0.06, CEO_DESK_X + x, 0.37, SUITE_D / 2 + z, { shadow: true });
+    // Glass partitions above a knee wall with warm oak top rails: west (x = 0) and front (z = SUITE_D).
+    part(mat.wall, 0.14, 0.72, SUITE_D, 0, 0.36, SUITE_D / 2);
+    part(mat.wall, SUITE_W, 0.72, 0.14, SUITE_W / 2, 0.36, SUITE_D);
+    part(mat.glassPane, 0.05, SUITE_GLASS_H - 0.72, SUITE_D, 0, 0.72 + (SUITE_GLASS_H - 0.72) / 2, SUITE_D / 2, { ghost: true });
+    part(mat.glassPane, SUITE_W, SUITE_GLASS_H - 0.72, 0.05, SUITE_W / 2, 0.72 + (SUITE_GLASS_H - 0.72) / 2, SUITE_D, { ghost: true });
+    for (const z of [0, SUITE_D / 2, SUITE_D]) part(mat.trim, 0.13, SUITE_GLASS_H, 0.13, 0, SUITE_GLASS_H / 2, z);
+    for (const x of [SUITE_W / 3, (2 * SUITE_W) / 3, SUITE_W]) part(mat.trim, 0.13, SUITE_GLASS_H, 0.13, x, SUITE_GLASS_H / 2, SUITE_D);
+    part(mat.trim, 0.16, 0.12, SUITE_D, 0, SUITE_GLASS_H - 0.06, SUITE_D / 2);
+    part(mat.trim, SUITE_W, 0.12, 0.16, SUITE_W / 2, SUITE_GLASS_H - 0.06, SUITE_D);
+    // Low executive credenza along the back wall and two visitor armchairs facing the big desk.
+    const credenza = std('#8c684a');
+    part(credenza, 3.6, 0.76, 0.62, 4.3, 0.38, 0.45, { shadow: true });
+    part(mat.deskTop, 3.68, 0.05, 0.68, 4.3, 0.78, 0.45);
+    const guestFabric = std('#9c8570');
+    for (const gz of [SUITE_D / 2 - 1.35, SUITE_D / 2 + 1.35]) {
+      part(guestFabric, 0.72, 0.36, 0.72, CEO_DESK_X - 2.15, 0.24, gz, { shadow: true });
+      part(guestFabric, 0.16, 0.72, 0.72, CEO_DESK_X - 2.45, 0.44, gz, { shadow: true });
+    }
+    // The big executive desk, along z, with a leather blotter and a station for each of the MAX_CEOS slots.
+    part(mat.deskTop, 1.65, 0.08, 6.2, CEO_DESK_X, 0.76, SUITE_D / 2, { shadow: true });
+    part(mat.dark, 0.72, 0.015, 5.4, CEO_DESK_X + 0.12, 0.81, SUITE_D / 2);
+    for (const [x, z] of [[-0.7, -2.85], [0.7, -2.85], [-0.7, 2.85], [0.7, 2.85]]) {
+      part(mat.metal, 0.07, 0.74, 0.07, CEO_DESK_X + x, 0.37, SUITE_D / 2 + z, { shadow: true });
     }
     CEO_SLOT_Z.slice(0, MAX_CEOS).forEach((dz, slot) => {
       const station = new THREE.Group();
       station.position.set(CEO_DESK_X, 0, SUITE_D / 2 + dz);
       const stand = mesh(geo.standBase, mat.metal);
-      stand.position.set(-0.1, 0.8, 0);
+      stand.position.set(-0.15, 0.8, 0);
       const neck = mesh(geo.neck, mat.metal);
-      neck.position.set(-0.1, 0.94, 0);
+      neck.position.set(-0.15, 0.94, 0);
       const bezel = mesh(geo.bezel, mat.dark);
       bezel.rotation.y = Math.PI / 2;
-      bezel.position.set(-0.1, 1.2, 0);
+      bezel.position.set(-0.15, 1.2, 0);
       const screen = new THREE.Mesh(geo.screen, mat.screenOff);
       screen.rotation.y = Math.PI / 2;
-      screen.position.set(-0.07, 1.2, 0);
+      screen.position.set(-0.12, 1.2, 0);
       const keyboard = mesh(geo.keyboard, mat.keyboard, { shadow: false });
       keyboard.rotation.y = Math.PI / 2;
-      keyboard.position.set(0.45, 0.81, 0);
+      keyboard.position.set(0.45, 0.82, 0);
       const chair = new THREE.Group();
       const seat = mesh(geo.seat, mat.chair);
       seat.position.y = 0.44;
@@ -820,8 +905,9 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       suiteScreens.push(screen);
       suiteChairs.push(chair);
     });
-    addPlant(suite, SUITE_W - 0.8, 0.9, 99);
-    addPlant(suite, 1.0, SUITE_D - 0.8, 100);
+    addPlant(suite, SUITE_W - 0.9, 0.95, 99);
+    addPlant(suite, 1.0, SUITE_D - 0.9, 100);
+    addLamp(suite, 1.0, 1.0);
   }
 
   function buildWindow(side, z) {
@@ -847,6 +933,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     group.add(sill);
     group.position.set(side * (room.w / 2 - 0.02), 4.1, z);
     group.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2;
+    group.userData.side = side;
     windows.add(group);
     const beamGroup = new THREE.Group();
     const beam = decor(new THREE.Mesh(geo.beam, mat.beam));
@@ -863,9 +950,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     if (w === room.w && d === room.d && windows.children.length) return;
     room.w = w;
     room.d = d;
-    floor.scale.set(w, d, 1);
-    floor.position.set(0, 0, d / 2);
-    floorTex.repeat.set(w / 4, d / 4);
+    // The floor runs on past the open front and sides of the room, so a framed view never shows its edge.
+    floor.scale.set(w + 2 * FLOOR_APRON, d + FLOOR_APRON, 1);
+    floor.position.set(0, 0, (d + FLOOR_APRON) / 2);
+    floorTex.repeat.set((w + 2 * FLOOR_APRON) / 4, (d + FLOOR_APRON) / 4);
     backWall.scale.set(w + 0.8, WALL_H, 0.4);
     backWall.position.set(0, WALL_H / 2, BACK_Z - 0.2);
     for (const [wall, side] of [[leftWall, -1], [rightWall, 1]]) {
@@ -891,6 +979,30 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }
   layoutRoom(ROOM_MIN_W, ROOM_MIN_D);
 
+  // Dust motes drifting in the daylight: the room breathes even when nobody works. Positions are
+  // in a unit box scaled to the room each frame.
+  const MOTES = 140;
+  const moteSeed = new Float32Array(MOTES * 3);
+  const motePos = new Float32Array(MOTES * 3);
+  {
+    const r = rng(77);
+    for (let i = 0; i < moteSeed.length; i += 1) moteSeed[i] = r();
+  }
+  geo.mote.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+  const motes = decor(new THREE.Points(geo.mote, mat.mote));
+  motes.frustumCulled = false;
+  scene.add(motes);
+  function driftMotes(t) {
+    for (let i = 0; i < MOTES; i += 1) {
+      const [a, b, c] = [moteSeed[i * 3], moteSeed[i * 3 + 1], moteSeed[i * 3 + 2]];
+      motePos[i * 3] = (a - 0.5) * room.w + Math.sin(t * 0.13 + c * 40) * 0.8;
+      motePos[i * 3 + 1] = 0.6 + ((b + t * 0.006 * (0.5 + c)) % 1) * 5.5;
+      motePos[i * 3 + 2] = c * room.d + Math.cos(t * 0.11 + a * 40) * 0.8;
+    }
+    geo.mote.attributes.position.needsUpdate = true;
+  }
+  driftMotes(0);
+
   // Whiteboard: frame, header texture with the columns, post-its in front. Everything on the back
   // wall sits flat against it (the wall surface is at z = 0): frame 0.06 deep, face and post-its just in front.
   const boardFrame = mesh(unitBox, mat.frame, { shadow: false });
@@ -909,16 +1021,16 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const clockFace = canvasTexture(256, 256);
   {
     const { ctx } = clockFace;
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = PALETTE.paper;
     ctx.beginPath();
     ctx.arc(128, 128, 124, 0, Math.PI * 2);
     ctx.fill();
     ctx.lineWidth = 10;
-    ctx.strokeStyle = '#1f2937';
+    ctx.strokeStyle = PALETTE.ink;
     ctx.stroke();
     for (let i = 0; i < 12; i += 1) {
       const a = (i / 12) * Math.PI * 2;
-      ctx.fillStyle = '#1f2937';
+      ctx.fillStyle = PALETTE.ink;
       ctx.fillRect(128 + Math.sin(a) * 100 - 4, 128 - Math.cos(a) * 100 - 4, 8, 8);
     }
     clockFace.texture.needsUpdate = true;
@@ -926,7 +1038,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const clockDisc = new THREE.Mesh(keep(new THREE.CircleGeometry(1.1, 32)),
     keep(new THREE.MeshStandardMaterial({ map: clockFace.texture, transparent: true })));
   clockDisc.position.z = 0.06;
-  const handMaterial = std('#111827');
+  const handMaterial = std(PALETTE.ink);
   const hourHand = new THREE.Mesh(unitBox, handMaterial);
   hourHand.scale.set(0.08, 0.55, 0.02);
   const minuteHand = new THREE.Mesh(unitBox, handMaterial);
@@ -957,33 +1069,33 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     return m;
   };
   /** A piece of furniture against a wall that opens a panel, with a plate above it. */
-  function furniture(pick, title, subtitle, x, z, rotationY, build) {
+  function furniture(pick, title, subtitle, x, z, rotationY, build, plateY = 3.4) {
     const group = new THREE.Group();
     build(group);
     group.position.set(x, 0, z);
     group.rotation.y = rotationY;
     group.userData.pick = { type: pick };
-    const plate = addLabel('plate', 44, 30, 70);
+    const plate = addLabel('plate', 22, 30, 70);
     plate.setPlate(title, subtitle);
-    plate.sprite.position.set(0, 3.4, 0);
+    plate.sprite.position.set(0, plateY, 0);
     group.add(plate.sprite);
     scene.add(group);
     return group;
   }
   // Reports: a filing cabinet with three drawers.
   const cabinet = furniture('reports', 'Reports', 'filing cabinet', 15, BACK_Z + 0.7, 0, (g) => {
-    const steel = std('#64748b', { metalness: 0.3 });
-    const drawer = std('#94a3b8', { metalness: 0.3 });
+    const steel = std('#a39684');
+    const drawer = std('#c4b6a3');
     g.add(box(1.4, 2.4, 1.1, steel, 0, 1.2, 0));
     for (let i = 0; i < 3; i += 1) {
       g.add(box(1.2, 0.62, 0.05, drawer, 0, 0.5 + i * 0.75, 0.56));
       g.add(box(0.4, 0.06, 0.08, mat.metal, 0, 0.62 + i * 0.75, 0.62));
     }
-  });
+  }, 3.0);
   // Run history: a server rack with blinking lights.
   const rackLights = [];
   const rack = furniture('runs', 'Runs', 'history of agents and routines', 19.5, BACK_Z + 0.8, 0, (g) => {
-    const unit = std('#1f2937');
+    const unit = std('#4f453e');
     g.add(box(1.6, 3.2, 1.3, mat.dark, 0, 1.6, 0));
     const green = keep(new THREE.MeshBasicMaterial({ color: '#22c55e' }));
     const blue = keep(new THREE.MeshBasicMaterial({ color: '#3b82f6' }));
@@ -995,26 +1107,71 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       g.add(light);
       g.add(box(1.3, 0.5, 0.04, unit, 0.1, 0.5 + Math.floor(i / 2) * 0.7, 0.66));
     }
-  });
+  }, 3.95);
   // Memory: a bookshelf on the left wall.
-  shelf = furniture('memory', 'Memory', 'notes for the agents', -room.w / 2 + 0.6, 6, Math.PI / 2, (g) => {
-    const wood = std('#8b5e3c');
+  shelf = furniture('memory', 'Memory', 'notes for the agents', -room.w / 2 + 0.6, 11, Math.PI / 2, (g) => {
+    const wood = std('#b08560');
     g.add(box(3.2, 0.1, 0.8, wood, 0, 0.05, 0), box(3.2, 0.1, 0.8, wood, 0, 2.6, 0));
     g.add(box(0.1, 2.6, 0.8, wood, -1.55, 1.3, 0), box(0.1, 2.6, 0.8, wood, 1.55, 1.3, 0));
     for (let shelfIndex = 0; shelfIndex < 3; shelfIndex += 1) {
       g.add(box(3.1, 0.06, 0.78, wood, 0, 0.85 * shelfIndex + 0.1, 0));
       for (let i = 0; i < 9; i += 1) {
-        const book = colorMaterial(`#${new THREE.Color().setHSL(((shelfIndex * 9 + i) * 0.13) % 1, 0.5, 0.45).getHexString()}`);
+        const k = (shelfIndex * 9 + i) * 7;
+        const book = colorMaterial(`#${new THREE.Color().setHSL((0.02 + (k % 11) * 0.011), 0.28 + (k % 3) * 0.08, 0.48 + (k % 5) * 0.05).getHexString()}`);
         const h = 0.5 + ((i * 7 + shelfIndex) % 4) * 0.06;
         g.add(box(0.22, h, 0.55, book, -1.3 + i * 0.32, 0.85 * shelfIndex + 0.13 + h / 2, 0));
       }
     }
   });
 
+  // A break bay: rectangular rug matching the zone grid, sofa, armchair, coffee table, coffee counter and plant. Pure decoration.
+  lounge = new THREE.Group();
+  {
+    const fabric = std('#b7a089');
+    const cushion = std('#c9b49c');
+    const wood = std('#a77d58');
+    const rug = mesh(geo.plane, std('#dccab0'), { shadow: false });
+    rug.rotation.x = -Math.PI / 2;
+    rug.scale.set(9.4, 5.2, 1);
+    rug.position.y = 0.012;
+    lounge.add(rug);
+    // Sofa on the back-left of the rug.
+    lounge.add(box(3.4, 0.45, 1.0, fabric, -0.9, 0.225, -1.15), box(3.4, 0.75, 0.3, fabric, -0.9, 0.6, -1.6));
+    lounge.add(box(0.3, 0.6, 1.0, fabric, -2.55, 0.45, -1.15), box(0.3, 0.6, 1.0, fabric, 0.75, 0.45, -1.15));
+    lounge.add(box(1.48, 0.12, 0.85, cushion, -1.68, 0.5, -1.1), box(1.48, 0.12, 0.85, cushion, -0.12, 0.5, -1.1));
+    // Coffee table with mug in front of the sofa.
+    lounge.add(box(1.9, 0.08, 0.95, wood, -0.9, 0.42, 0.7),
+      box(0.08, 0.38, 0.08, wood, -1.75, 0.19, 0.32), box(0.08, 0.38, 0.08, wood, -0.05, 0.19, 0.32),
+      box(0.08, 0.38, 0.08, wood, -1.75, 0.19, 1.08), box(0.08, 0.38, 0.08, wood, -0.05, 0.19, 1.08));
+    const cup = mesh(geo.mug, mat.mug, { shadow: false });
+    cup.position.set(-0.5, 0.51, 0.65);
+    lounge.add(cup);
+    // Side armchair facing the coffee table, balancing the right half of the bay.
+    const chair = new THREE.Group();
+    chair.position.set(2.4, 0, 0.75);
+    chair.rotation.y = -Math.PI / 2;
+    chair.add(
+      box(1.15, 0.42, 0.95, fabric, 0, 0.21, 0),
+      box(1.15, 0.72, 0.26, fabric, 0, 0.57, -0.4),
+      box(0.22, 0.58, 0.95, fabric, -0.58, 0.43, 0),
+      box(0.22, 0.58, 0.95, fabric, 0.58, 0.43, 0),
+      box(0.95, 0.12, 0.8, cushion, 0, 0.47, 0.05),
+    );
+    lounge.add(chair);
+    // Counter with the coffee machine, tucked neatly onto the back-right of the rug.
+    lounge.add(box(1.6, 0.9, 0.68, std('#d8c7af'), 2.65, 0.45, -1.2), box(0.45, 0.55, 0.4, mat.dark, 2.55, 1.18, -1.25));
+    const counterCup = mesh(geo.mug, mat.mug, { shadow: false });
+    counterCup.position.set(3.05, 0.99, -1.15);
+    lounge.add(counterCup);
+    addPlant(lounge, -3.75, 0.85, 61);
+    lounge.traverse((m) => { m.raycast = () => {}; });
+    scene.add(lounge);
+  }
+
   /** Place the wall furniture for a room `w` wide (wallLayout) and remember the board size. */
   let postitsPerRow = 6;
   function placeWall(w) {
-    const l = wallLayout(w, { reserveRight: SUITE_W });
+    const l = wallLayout(w, { reserveRight: SUITE_W, calendarW: 7.2, gap: 1.0 });
     BOARD.x = l.board.x;
     BOARD.w = l.board.w;
     BOARD.h = l.board.h;
@@ -1025,6 +1182,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     boardFace.scale.set(BOARD.w, BOARD.h, 1);
     boardFace.position.set(BOARD.x, BOARD.y, BACK_Z + 0.065);
     CALENDAR.x = l.calendar.x;
+    CALENDAR.w = l.calendar.w;
+    calendar.scale.set(CALENDAR.w, CALENDAR.h, 1);
     calendar.position.x = CALENDAR.x;
     clock.position.x = CALENDAR.x;
     cabinet.position.x = l.cabinet.x;
@@ -1108,7 +1267,9 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       plant.add(leaf);
     }
     plant.position.set(x, 0, z);
+    plant.userData.phase = r() * 6;
     group.add(plant);
+    plants.push(plant);
   }
 
   function addLamp(group, x, z) {
@@ -1153,13 +1314,13 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         const key = `${name}|${working}|${open}`;
         if (key === last) return;
         last = key;
-        const accent = working ? STATUS_COLORS.running : '#6b7280';
+        const accent = working ? STATUS_COLORS.running : '#b3a693';
         ctx.clearRect(0, 0, 1640, 240);
         roundRect(ctx, 6, 6, 1628, 228, 36);
-        ctx.fillStyle = '#10151d';
+        ctx.fillStyle = PALETTE.paper;
         ctx.fill();
-        ctx.lineWidth = 8;
-        ctx.strokeStyle = accent;
+        ctx.lineWidth = 6;
+        ctx.strokeStyle = PALETTE.line;
         ctx.stroke();
         ctx.textBaseline = 'middle';
         ctx.textAlign = 'left';
@@ -1174,10 +1335,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         const nameMax = openX - 48 - 56;
         const { px } = fitFontSize((t, size) => measure(t, size), name, nameMax, 130, 56);
         ctx.font = `bold ${px}px system-ui, sans-serif`;
-        ctx.fillStyle = '#f3f6fa';
+        ctx.fillStyle = PALETTE.ink;
         ctx.fillText(wrapLines(ctx, name, nameMax, 1)[0] ?? '', 56, 124);
         ctx.font = '56px system-ui, sans-serif';
-        ctx.fillStyle = '#9da7b3';
+        ctx.fillStyle = PALETTE.inkSoft;
         ctx.fillText(openText, openX, 126);
         roundRect(ctx, pillX, 60, pill.width, 120, 60);
         ctx.fillStyle = accent;
@@ -1229,6 +1390,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   function removeZone(zone) {
     for (const [id, person] of [...people]) if (person.zoneKey === zone.key) removePerson(id);
+    for (let i = plants.length - 1; i >= 0; i -= 1) if (plants[i].parent === zone.group) plants.splice(i, 1);
     freeMaterial(zone.sign.mesh.material);
     scene.remove(zone.group);
     zones.delete(zone.key);
@@ -1365,21 +1527,68 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     return halo;
   }
 
+  let hoveredPersonId = null;
+  function syncPersonLabel(person) {
+    const active = Boolean(person.signal);
+    const hovered = person.id === hoveredPersonId;
+    person.label.enabled = active || hovered;
+    person.label.priority = active ? signalPriority(person.signal) : (hovered ? 110 : 20);
+  }
+  function setHoveredPerson(id) {
+    if (id === hoveredPersonId) return;
+    const prev = hoveredPersonId !== null ? people.get(hoveredPersonId) : null;
+    hoveredPersonId = id;
+    if (prev) syncPersonLabel(prev);
+    const next = id !== null ? people.get(id) : null;
+    if (next) syncPersonLabel(next);
+  }
+
   function makePerson(p) {
     const { run } = p;
     const figure = makeFigure(appearanceOf(run, p.n, p.count), run.id);
     const { group } = figure;
     const halo = makeHalo();
     group.add(halo);
-    // One bubble over the head: persona #n, repository and time.
-    const label = addLabel('bubble', 72, 40, 110);
-    label.sprite.position.y = 1.95;
+    const signalHalo = decor(new THREE.Mesh(geo.signalRing, signalHaloMaterials.question));
+    signalHalo.rotation.x = -Math.PI / 2;
+    signalHalo.position.set(0, 0.045, 0.08);
+    signalHalo.visible = false;
+    group.add(signalHalo);
+    // Compact bubble over the head: shown on hover or while signalling (question, blocked, note); always clear of zone signs.
+    const label = addLabel('bubble', 44, 20, 110, { enabled: false, avoidSigns: true });
+    label.sprite.position.set(0, 2.0, 0);
     group.add(label.sprite);
+    // A floating gem above the raised hand while the agent asks, is blocked or leaves a note (run events).
+    const mark = decor(new THREE.Mesh(geo.mark, signalMaterials.question));
+    mark.visible = false;
+    mark.position.set(0.42, MARK_Y, 0);
+    group.add(mark);
     group.userData.pick = { type: 'run', id: run.id };
     return {
-      id: run.id, ...figure, label, halo, run, p, state: null, desk: null, zoneKey: '', zoneName: '',
+      id: run.id, ...figure, label, halo, signalHalo, mark, signal: null, run, p, state: null, desk: null, zoneKey: '', zoneName: '',
       phase: (hashOf(run.id) % 100) / 16, variant: hashOf(run.id),
     };
+  }
+
+  /** Show (or clear) what a person is signalling: the gem, floor ring, raised hand and bubble priority. */
+  function setSignal(person, signal) {
+    person.signal = signal ?? null;
+    const urgent = Boolean(signal) && signal.kind !== 'note';
+    person.mark.visible = Boolean(signal);
+    person.signalHalo.visible = urgent;
+    if (signal) {
+      person.mark.material = signalMaterials[signal.kind];
+      person.signalHalo.material = signalHaloMaterials[signal.kind];
+    }
+    syncPersonLabel(person);
+    if (reducedMotion || urgent) {
+      // Set the raised hand immediately (the animation loop waves it smoothly when motion is enabled).
+      person.body.position.y = urgent ? -0.28 : -0.34;
+      person.arms[1].shoulder.rotation.x = urgent ? 3.05 : 0.5;
+      person.arms[1].shoulder.rotation.z = urgent ? 0.62 : 0;
+      person.arms[1].elbow.rotation.x = urgent ? 0.04 : 1.0;
+      person.arms[1].elbow.rotation.z = 0;
+    }
   }
 
   function removePerson(runId) {
@@ -1419,14 +1628,18 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   function refreshPersonText(person, now) {
     const { run } = person;
     const where = run.repo || person.zoneName;
-    person.label.setBubble(`${person.p.label} · ${where}`, `${formatElapsed(now - parseTime(run.started_at))} · working`, STATUS_COLORS.running);
+    const style = person.signal ? SIGNAL_STYLE[person.signal.kind] : null;
+    const urgent = Boolean(style) && person.signal.kind !== 'note';
+    person.label.setBubble(`${person.p.label} · ${where}`, style
+      ? `${style.mark} ${person.signal.message}`
+      : `${formatElapsed(now - parseTime(run.started_at))} · working`, style ? style.color : STATUS_COLORS.running,
+    urgent, style?.ink ?? null);
   }
 
   function updatePerson(person, p, zone, now) {
     person.p = p;
     person.run = p.run;
     person.zoneName = zone.name;
-    person.label.zoneKey = zone.key;
     if (person.state !== p.state) poseFor(person);
     person.state = p.state;
     refreshPersonText(person, now);
@@ -1439,8 +1652,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   let ceoList = []; // selectCeos(...).ceos
   let ceoHidden = 0;
   let highlighted = null; // session whose agents are marked
-  const suitePlate = addLabel('plate', 44, 30, 70);
-  suitePlate.sprite.position.set(SUITE_W / 2, 3.4, SUITE_D / 2);
+  const suitePlate = addLabel('plate', 30, 30, 70);
+  suitePlate.sprite.position.set(SUITE_W / 2, 3.5, SUITE_D / 2);
   suite.add(suitePlate.sprite);
   suitePlate.setPlate('Direction', 'nobody in');
 
@@ -1469,7 +1682,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const figure = makeFigure(ceoLook(c.session), c.session);
     const halo = makeHalo();
     figure.group.add(halo);
-    const label = addLabel('bubble', 72, 50, 140);
+    const label = addLabel('bubble', 36, 55, 140);
     label.sprite.position.y = 1.95;
     figure.group.add(label.sprite);
     figure.group.userData.pick = { type: 'ceo', id: c.session };
@@ -1487,7 +1700,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }
 
   function refreshCeoText(f) {
-    f.label.setBubble(`CEO · ${f.c.label}`, `${f.c.state} · ${f.c.text}`, f.c.state === 'busy' ? '#f59e0b' : '#9ca3af');
+    f.label.setBubble(`CEO · ${f.c.label}`, `${f.c.state} · ${f.c.text}`, f.c.state === 'busy' ? STATUS_COLORS.running : STATUS_COLORS.skipped);
   }
 
   /** Draw one CEO per live presence (at most MAX_CEOS); the slot of each stays while it stays. */
@@ -1521,6 +1734,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     suiteStations.forEach((station, slot) => {
       station.visible = slot === 0 || [...ceos.values()].some((f) => f.slot === slot);
     });
+    suitePlate.enabled = !ceoList.length;
     suitePlate.setPlate('Direction', ceoList.length
       ? `${ceoList.length} CEO${ceoList.length === 1 ? '' : 's'}${ceoHidden ? ` (+${ceoHidden})` : ''} in`
       : 'nobody in');
@@ -1554,10 +1768,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   function drawBoardHeader(counts) {
     const { ctx, texture } = boardHeader;
-    ctx.fillStyle = '#fafafa';
+    ctx.fillStyle = PALETTE.paper;
     ctx.fillRect(0, 0, 1100, 250);
     const colW = 1100 / COLUMNS.length;
-    ctx.strokeStyle = '#cbd5e1';
+    ctx.strokeStyle = PALETTE.line;
     ctx.lineWidth = 3;
     COLUMNS.forEach(([status, title], i) => {
       if (i) {
@@ -1566,7 +1780,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         ctx.lineTo(i * colW, 242);
         ctx.stroke();
       }
-      ctx.fillStyle = '#1f2937';
+      ctx.fillStyle = PALETTE.ink;
       ctx.font = 'bold 22px system-ui, sans-serif';
       ctx.textBaseline = 'top';
       ctx.fillText(`${title} (${counts[status] ?? 0})`, i * colW + 14, 10);
@@ -1626,11 +1840,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     if (key === calendarKey) return;
     calendarKey = key;
     const { ctx, texture } = calendarTexture;
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = PALETTE.paper;
     ctx.fillRect(0, 0, 900, 360);
-    ctx.fillStyle = '#b91c1c';
+    ctx.fillStyle = '#a8664c';
     ctx.fillRect(0, 0, 900, 56);
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = PALETTE.paper;
     ctx.font = 'bold 30px system-ui, sans-serif';
     ctx.textBaseline = 'middle';
     ctx.fillText('Routines · next runs', 20, 28);
@@ -1647,11 +1861,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       ctx.beginPath();
       ctx.arc(30, y + 15, 10, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = '#111827';
+      ctx.fillStyle = PALETTE.ink;
       ctx.font = 'bold 26px system-ui, sans-serif';
       ctx.fillText(wrapLines(ctx, r.name, 380, 1)[0] ?? '', 52, y);
       ctx.font = '24px system-ui, sans-serif';
-      ctx.fillStyle = '#374151';
+      ctx.fillStyle = PALETTE.inkSoft;
       const when = r.running ? 'running now' : !r.enabled ? 'disabled' : r.next_run ? new Date(r.next_run).toLocaleString([], {
         weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
       }) : r.schedule;
@@ -1668,7 +1882,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   // ---- Camera: framing and flights ------------------------------------------------------------
   let fly = null;
   let userMoved = false;
-  const frames = { busy: null, all: null };
+  const frames = { busy: null, busyPortrait: null, all: null };
   let framedKey = '';
 
   function flyTo(position, target, instant = false) {
@@ -1687,13 +1901,22 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }
 
   function frameCamera(kind, instant = false) {
-    const box = frames[kind] ?? frames.all;
+    const portrait = camera.aspect < 0.9;
+    let box = (portrait && kind === 'busy' ? frames.busyPortrait : frames[kind]) ?? frames.all;
     if (!box) return;
-    // The HUD (left) and the side panel (right) cover part of the view: fit the box in what is left.
+    // The HUD (top-left) and the side panel (right) cover part of the view: keep content clear of them
+    // while letting the foreground fill the space below a partial-height HUD.
     measureBlockers();
-    const inset = viewInsets(blockers, renderer.domElement.clientWidth);
+    const avoid = viewAvoid(blockers, renderer.domElement.clientWidth, renderer.domElement.clientHeight);
     const f = frameBox(box, {
-      fov: camera.fov, aspect: camera.aspect, insetLeft: inset.left, insetRight: inset.right, margin: kind === 'all' ? 0.2 : 1.5,
+      ...(portrait ? VIEW_ANGLE_PORTRAIT : VIEW_ANGLE),
+      fov: camera.fov,
+      aspect: camera.aspect,
+      insetLeft: avoid.left,
+      insetRight: avoid.right,
+      overlays: portrait ? [] : avoid.overlays,
+      pad: portrait ? 0.03 : 0.02,
+      margin: 0.2,
     });
     flyTo(f.position, f.target, instant);
   }
@@ -1721,11 +1944,15 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }
 
   // ---- Applying data -----------------------------------------------------------------------
-  const state = { tasks: [], runs: [], routines: [], presence: [], tasksError: null, updated: null, error: null, hiddenZones: 0 };
+  const state = {
+    tasks: [], runs: [], routines: [], presence: [], events: [], tasksError: null, updated: null, error: null, hiddenZones: 0,
+  };
+  const MAX_EVENTS = 400; // the latest run events kept for signalsOf
 
   function applyData() {
     const { tasks, runs, routines } = state;
     const now = Date.now();
+    const signals = signalsOf(state.events, now);
     // Zones: one per repository in the run history and per routine project (planZones), in a stable
     // order, whether anybody works there or not. Tasks only add to the open count of the sign.
     const plan = planZones({ runs, routines, sticky: [...zones.values()].map((z) => z.name), max: MAX_ZONES });
@@ -1775,18 +2002,43 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         people.set(id, person);
       }
       updatePerson(person, p, zone, now);
+      setSignal(person, signals.get(id));
+      refreshPersonText(person, now);
     }
 
     // Layout: zones in rows, the room grows to fit them.
-    const placed = layoutZones(kept.map((z) => ({ key: z.key, width: ZONE_W, depth: zones.get(z.key).depth })), { startZ: ZONES_START_Z });
-    for (const z of kept) {
-      const zone = zones.get(z.key);
-      const at = placed.positions.get(z.key);
-      zone.group.position.set(at.x, 0, at.z);
-    }
+    // Two zones per row (one on a portrait screen): a deeper, narrower floor fills a screen better
+    // than one long row.
+    const perRow = camera.aspect < 0.9 ? 1 : 2;
+    const zoneGap = perRow > 1 ? 2.4 : 1.5;
+    const rowWidth = ZONE_W * perRow + (perRow - 1) * zoneGap;
+    const placed = layoutZones(kept.map((z) => ({ key: z.key, width: ZONE_W, depth: zones.get(z.key).depth })),
+      { startZ: ZONES_START_Z, gap: zoneGap, maxRowWidth: rowWidth });
     const size = roomSize(placed);
     layoutRoom(size.w, size.d);
-    updateFrames(kept, placed);
+    // On landscape screens align the zone block under the whiteboard-to-CEO-office focal span so no
+    // empty corridor opens under the executive office.
+    const focalCenter = (BOARD.x - BOARD.w / 2 + size.w / 2) / 2 + 0.1;
+    const maxShift = Math.max(0, size.w / 2 - rowWidth / 2 - 1.5);
+    const zoneShiftX = perRow > 1 ? Math.max(-maxShift, Math.min(maxShift, focalCenter)) : 0;
+    const oddLastRow = perRow > 1 && kept.length > 0 && kept.length % perRow === 1;
+    kept.forEach((z, idx) => {
+      const zone = zones.get(z.key);
+      const at = placed.positions.get(z.key);
+      // When an odd last row has a companion break bay, align the lone zone to column 1 so the grid stays square.
+      const x = oddLastRow && idx === kept.length - 1 ? -rowWidth / 2 + ZONE_W / 2 : at.x;
+      zone.group.position.set(x + zoneShiftX, 0, at.z);
+    });
+    // Place the break bay in column 2 beside an odd last row on desktop so it integrates cleanly into
+    // the 2-column grid (directly under the second column); hidden on even grids and on portrait.
+    lounge.visible = oddLastRow;
+    if (lounge.visible) {
+      const lastZone = kept[kept.length - 1];
+      const lastPos = placed.positions.get(lastZone.key);
+      const lastDepth = zones.get(lastZone.key).depth;
+      lounge.position.set(zoneShiftX + rowWidth / 2 - ZONE_W / 2, 0, lastPos.z + lastDepth / 2);
+    }
+    updateFrames(kept);
 
     updatePostits(tasks);
     updateCalendar(routines);
@@ -1795,21 +2047,46 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }
 
   /** The boxes the camera can frame: the zones with people (or all zones), and the whole room. */
-  function updateFrames(kept, placed) {
-    const boxOf = (list) => {
-      const box = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity, height: 3.4 };
-      for (const z of list) {
-        const zone = zones.get(z.key);
-        const { x, z: zz } = placed.positions.get(z.key);
-        box.minX = Math.min(box.minX, x - ZONE_W / 2);
-        box.maxX = Math.max(box.maxX, x + ZONE_W / 2);
-        box.minZ = Math.min(box.minZ, zz);
-        box.maxZ = Math.max(box.maxZ, zz + zone.depth);
-      }
-      return Number.isFinite(box.minX) ? box : null;
+  function updateFrames(kept) {
+    const zoneBox = (z) => {
+      const zone = zones.get(z.key);
+      const { x, z: zz } = zone.group.position;
+      return {
+        minX: x - ZONE_W / 2,
+        maxX: x + ZONE_W / 2,
+        minZ: zz,
+        maxZ: zz + zone.depth,
+        height: 2.6,
+      };
     };
+    const unionOf = (boxes) => ({
+      minX: Math.min(...boxes.map((b) => b.minX)),
+      maxX: Math.max(...boxes.map((b) => b.maxX)),
+      minZ: Math.min(...boxes.map((b) => b.minZ)),
+      maxZ: Math.max(...boxes.map((b) => b.maxZ)),
+      height: 3.4,
+    });
     const busy = kept.filter((z) => z.people.length);
-    frames.busy = busy.length ? boxOf(busy) : null;
+    if (busy.length) {
+      // Pass each busy zone, the back wall (board to rack) and the CEO suite separately so empty
+      // floor in front of the whiteboard never pushes the camera back.
+      const zoneBoxes = busy.map(zoneBox);
+      const extras = [
+        { minX: BOARD.x - BOARD.w / 2, maxX: room.w / 2 - SUITE_W, minZ: BACK_Z, maxZ: 1.2, height: BOARD_TOP },
+        { minX: room.w / 2 - SUITE_W, maxX: room.w / 2, minZ: BACK_Z, maxZ: SUITE_D, height: 4.5 },
+      ];
+      if (lounge.visible) {
+        extras.push({
+          minX: lounge.position.x - 4.7, maxX: lounge.position.x + 4.7, minZ: lounge.position.z - 2.6, maxZ: lounge.position.z + 2.6, height: 1.4,
+        });
+      }
+      frames.busy = [...zoneBoxes, ...extras];
+      const u = unionOf(zoneBoxes);
+      frames.busyPortrait = [u, { minX: u.minX, maxX: u.maxX, minZ: BACK_Z, maxZ: BACK_Z, height: WALL_H }];
+    } else {
+      frames.busy = null;
+      frames.busyPortrait = null;
+    }
     // The whole room: floor and the three walls (8 high, 0.4 thick); the executive office is inside it.
     frames.all = wholeBox(room, { wallH: WALL_H });
     // At load: the zones with people, or the whole room if nobody works. Later, only while nobody has
@@ -1841,13 +2118,13 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       state.tasksError ? el('div', { text: `Tasks: ${state.tasksError}` }) : null,
       el('div', { text: state.error ? `Update failed: ${state.error}` : `Updated ${state.updated ? state.updated.toLocaleTimeString() : '…'}` }),
       el('div', { class: 'legend' }, legend),
-      el('div', { class: 'hint', text: 'Drag to orbit, scroll to zoom, hover a person for details. Click people, post-its, whiteboard, calendar, cabinet, rack or bookshelf.' }),
+      el('div', { class: 'hint', text: 'Drag to orbit · scroll to zoom · hover or click any item.' }),
     ]));
     hudCeos.hidden = !ceoList.length;
     hudCeos.replaceChildren(...presentChildren([
       ...ceoList.map((c) => {
         const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
-        dot.style.background = c.state === 'busy' ? '#f59e0b' : '#9ca3af';
+        dot.style.background = c.state === 'busy' ? STATUS_COLORS.running : STATUS_COLORS.skipped;
         return el('button', {
           type: 'button',
           class: 'who ceo',
@@ -1868,8 +2145,23 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         dot.style.background = STATUS_COLORS.running;
         const time = el('span', { class: 'time', text: formatElapsed(now - parseTime(person.run.started_at)) });
         timeSpans.set(person.id, time);
-        return el('button', { type: 'button', class: 'who', onclick: () => focusPerson(person.id) },
-          dot, el('span', { text: `${person.p.label} · ${person.run.repo || person.zoneName}` }), time);
+        const style = person.signal ? SIGNAL_STYLE[person.signal.kind] : null;
+        let mark = null;
+        if (style) {
+          mark = el('span', { class: 'signal', text: style.mark, title: `${style.text}: ${person.signal.message}` });
+          mark.style.color = style.color;
+          dot.style.background = style.color;
+        }
+        return el('button', {
+          type: 'button',
+          class: 'who',
+          onclick: () => focusPerson(person.id),
+          onmouseenter: () => setHoveredPerson(person.id),
+          onmouseleave: () => setHoveredPerson(null),
+          onfocus: () => setHoveredPerson(person.id),
+          onblur: () => setHoveredPerson(null),
+        },
+        dot, el('span', { text: `${person.p.label} · ${person.run.repo || person.zoneName}` }), mark, time);
       })
       : [el('div', { class: 'muted', text: 'Nobody is working.' })]));
   }
@@ -1907,7 +2199,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     polling = true;
     again = false;
     try {
-      const [tasks, runs, routines, presence] = await Promise.all([
+      const since = state.events.length ? state.events[state.events.length - 1].id : 0;
+      const [tasks, runs, routines, presence, events] = await Promise.all([
         api('GET', '/tasks?status=all').then((list) => {
           state.tasksError = null;
           return list;
@@ -1922,9 +2215,14 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
           if (err instanceof Unauthorized) throw err;
           return []; // the office works without CEOs
         }),
+        api('GET', `/events?since=${since}&limit=200`).catch((err) => {
+          if (err instanceof Unauthorized) throw err;
+          return []; // without events, nobody signals
+        }),
       ]);
       if (stopped) return;
-      Object.assign(state, { tasks, runs, routines, presence, updated: new Date(), error: null });
+      const allEvents = [...state.events, ...(Array.isArray(events) ? events : [])].slice(-MAX_EVENTS);
+      Object.assign(state, { tasks, runs, routines, presence, events: allEvents, updated: new Date(), error: null });
       applyData();
     } catch (err) {
       if (err instanceof Unauthorized) {
@@ -2031,12 +2329,14 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       if (person) showTip(person, event);
       else if (ceo) showCeoTip(ceo, event);
       else tip.hidden = true;
+      setHoveredPerson(person ? person.id : null);
       const marked = ceo ? ceo.c.session : null;
       if (marked !== highlighted) setHighlight(marked);
     });
   };
   const onPointerLeave = () => {
     tip.hidden = true;
+    setHoveredPerson(null);
     setHighlight(null);
   };
   const onKey = (event) => {
@@ -2077,6 +2377,22 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   });
   resize();
 
+  /**
+   * A wall on the camera's side of the room is hidden (with its windows), like a cut-away dollhouse:
+   * only walls the camera has orbited behind cut away, so normal front views keep the corner intact.
+   */
+  function cutAway() {
+    const left = camera.position.x > -room.w / 2 + 0.5;
+    const right = camera.position.x < room.w / 2 - 0.5;
+    const back = camera.position.z > BACK_Z + 0.5;
+    leftWall.visible = skirtLeft.visible = left;
+    rightWall.visible = skirtRight.visible = right;
+    backWall.visible = skirtBack.visible = back;
+    for (const child of windows.children) {
+      if (child.userData.side) child.visible = child.userData.side < 0 ? left : right;
+    }
+  }
+
   const timer = new THREE.Clock();
   let frame = 0;
   function animate() {
@@ -2087,6 +2403,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const minutes = now.getMinutes() + now.getSeconds() / 60;
     minutePivot.rotation.z = -(minutes / 60) * Math.PI * 2;
     hourPivot.rotation.z = -(((now.getHours() % 12) + minutes / 60) / 12) * Math.PI * 2;
+    cutAway();
     if (fly) {
       const k = Math.min(1, (performance.now() - fly.start) / fly.duration);
       const e = 1 - (1 - k) ** 3;
@@ -2097,17 +2414,48 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     if (!reducedMotion) {
       for (const person of people.values()) {
         const ph = person.phase;
-        {
-          // Typing: forearms tap, the head follows the screen, the body breathes.
-          person.arms[0].shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph) * 0.04;
-          person.arms[1].shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph + 2) * 0.04;
-          person.arms[0].elbow.rotation.x = 1.0 + Math.sin(t * 17 + ph) * 0.14;
-          person.arms[1].elbow.rotation.x = 1.0 + Math.sin(t * 15 + ph + 1) * 0.14;
-          person.headPivot.rotation.x = 0.12 + Math.sin(t * 1.3 + ph) * 0.05;
+        const [left, right] = person.arms;
+        if (person.signal && person.signal.kind !== 'note') {
+          // Asking or blocked: right arm stretched high and outward, waving to catch attention.
+          person.body.position.y = -0.28;
+          left.shoulder.rotation.x = 0.5;
+          left.elbow.rotation.x = 1.0;
+          right.shoulder.rotation.x = 3.05;
+          right.shoulder.rotation.z = 0.62 + Math.sin(t * 6 + ph) * 0.22;
+          right.elbow.rotation.x = 0.04;
+          right.elbow.rotation.z = Math.sin(t * 6 + ph - 0.5) * 0.25;
+          person.headPivot.rotation.x = -0.18;
+          person.headPivot.rotation.y = Math.sin(t * 1.1 + ph) * 0.45;
+          person.body.rotation.x = -0.06;
+        } else {
+          // Typing: forearms tap, the head follows the screen, the body breathes. Now and then (every
+          // ~30 s, for 3 s) a stretch: leaning back with the arms up.
+          const stretch = briefPulse((t + ph * 7) % 31, 26, 3);
+          person.body.position.y = -0.34;
+          right.shoulder.rotation.z = 0;
+          right.elbow.rotation.z = 0;
+          left.shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph) * 0.04 * (1 - stretch) - stretch * 3.2;
+          right.shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph + 2) * 0.04 * (1 - stretch) - stretch * 3.2;
+          left.elbow.rotation.x = (1.0 + Math.sin(t * 17 + ph) * 0.14) * (1 - stretch * 0.7);
+          right.elbow.rotation.x = (1.0 + Math.sin(t * 15 + ph + 1) * 0.14) * (1 - stretch * 0.7);
+          person.headPivot.rotation.x = 0.12 + Math.sin(t * 1.3 + ph) * 0.05 - stretch * 0.4;
           person.headPivot.rotation.y = Math.sin(t * 0.7 + ph) * 0.12;
-          person.body.rotation.x = 0.08 + Math.sin(t * 2 + ph) * 0.015;
+          person.body.rotation.x = 0.08 + Math.sin(t * 2 + ph) * 0.015 - stretch * 0.2;
+        }
+        if (person.mark.visible) {
+          person.mark.position.y = MARK_Y + Math.sin(t * 2.8 + ph) * 0.1;
+          person.mark.rotation.y = t * 1.8;
+        }
+        if (person.signalHalo.visible) {
+          const pulse = 1 + Math.sin(t * 4.5 + ph) * 0.1;
+          person.signalHalo.scale.setScalar(pulse);
         }
       }
+      for (const plant of plants) {
+        plant.rotation.z = Math.sin(t * 0.7 + plant.userData.phase) * 0.025;
+        plant.rotation.x = Math.sin(t * 0.5 + plant.userData.phase * 2) * 0.02;
+      }
+      driftMotes(t);
       for (const f of ceos.values()) {
         const ph = f.phase;
         if (f.c.state === 'busy') {
