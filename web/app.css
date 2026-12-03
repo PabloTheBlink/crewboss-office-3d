@@ -166,9 +166,11 @@ details.panel[open] > summary { margin-bottom: 12px; }
   white-space: nowrap;
 }
 .badge.ok, .badge.done { color: var(--ok); }
-.badge.issues, .badge.high, .badge.running, .badge.in_progress { color: var(--warn); }
+.badge.active { color: var(--accent); }
+.badge.issues, .badge.high, .badge.running, .badge.in_progress, .badge.waiting, .badge.question { color: var(--warn); }
+.badge.waiting, .badge.question { background: color-mix(in srgb, var(--warn) 12%, transparent); }
 .badge.error { color: var(--danger); }
-.badge.skipped, .badge.low, .badge.open, .badge.medium { color: var(--muted); }
+.badge.skipped, .badge.low, .badge.open, .badge.medium, .badge.paused { color: var(--muted); }
 
 .comments { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
 .comments li { border-left: 3px solid var(--border); padding-left: 10px; }
@@ -322,3 +324,112 @@ body.office-mode main { max-width: none; padding: 0; }
 .event.in { border-left-color: #4a7fd1; }
 .event-message { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
 textarea { width: 100%; font: inherit; box-sizing: border-box; }
+
+/* Duties: list cards, waiting highlight, detail layout, conversation, in-page confirmation. */
+.stack-tight { display: grid; gap: 6px; }
+.badge-group { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.duty-card { gap: 6px; }
+.duty-card.duty-waiting {
+  border-color: var(--warn);
+  border-left: 4px solid var(--warn);
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg));
+}
+.duty-summary { font-size: 0.875rem; overflow-wrap: anywhere; }
+.duty-goal {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.duty-callout {
+  padding: 8px 12px;
+  border: 1px solid var(--warn);
+  border-left: 4px solid var(--warn);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warn) 10%, var(--bg));
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.duty-settings {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 14px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: 0.9rem;
+}
+.duty-settings dt { font-weight: 600; color: var(--muted); }
+.duty-settings dd { margin: 0; overflow-wrap: anywhere; }
+.duty-messages { margin: 0 0 12px; }
+.duty-msg {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--muted);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+.duty-msg.user {
+  border-left-color: var(--accent);
+  margin-left: 16px;
+}
+.duty-msg.duty {
+  margin-right: 16px;
+}
+.duty-msg.kind-question {
+  border-color: var(--warn);
+  border-left: 4px solid var(--warn);
+  background: color-mix(in srgb, var(--warn) 8%, var(--bg));
+}
+.duty-msg.kind-error {
+  border-color: var(--danger);
+  border-left: 4px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
+}
+.duty-msg-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.duty-actions-list {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+.confirm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 7%, var(--bg));
+  font-size: 0.9rem;
+}
+.confirm-bar[hidden], .inline-error[hidden] { display: none; }
+.inline-error {
+  padding: 8px 12px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg));
+  color: var(--danger);
+  font-size: 0.9rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.office .hud .working.duties { margin-top: 4px; }
+@media (max-width: 480px) {
+  .duty-settings { grid-template-columns: 1fr; gap: 2px; }
+  .duty-settings dt { margin-top: 6px; }
+  .duty-settings dt:first-child { margin-top: 0; }
+  .duty-msg.user { margin-left: 8px; }
+  .duty-msg.duty { margin-right: 8px; }
+}

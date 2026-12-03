@@ -7,6 +7,8 @@ import {
   CEO_DESK_X, CEO_JACKETS, CEO_SLOT_Z, MAX_CEOS, SUITE_D, SUITE_W, ceoAgentSet, ceoLook, ceoPlacement,
   ceoHudLine, ceoLabelOf, directingText, selectCeos, wholeBox, windowZs,
   isTaskStale, projectNameOf, projectNamesOf,
+  MAX_DUTY_MARKERS, dutyLastRunSummary, dutyMessageMeta, dutyStatusOf, formatDutyNextCheck,
+  formatRelativeNext, isDutiesApiMissing, isDutyRunning, orderDutyMessages, selectSceneDuties, sortDuties,
 } from '../web/logic.js';
 
 const NOW = Date.parse('2026-11-23T12:00:00.000Z');
@@ -722,4 +724,165 @@ test('frameBox with partial-height left overlay keeps upper boxes clear while le
       if (sy >= ov.y0 && sy <= ov.y1) assert.ok(sx >= ov.x1 - 1e-3, `corner clear of HUD: sx=${sx.toFixed(3)} sy=${sy.toFixed(3)}`);
     }
   }
+});
+
+// ---- Duties -------------------------------------------------------------------------------
+
+function duty(id, extra = {}) {
+  return {
+    id,
+    title: `Duty ${id}`,
+    goal: `Goal for ${id}`,
+    mode: 'read',
+    status: 'active',
+    awaiting_reply: 0,
+    next_check_at: new Date(NOW + 60 * MIN).toISOString(),
+    last_run_at: null,
+    created_at: iso(120 * MIN),
+    updated_at: iso(30 * MIN),
+    ...extra,
+  };
+}
+
+test('dutyStatusOf maps active, waiting for reply, paused, done and unknown statuses', () => {
+  assert.deepEqual(dutyStatusOf(duty('a')), { key: 'active', label: 'Active', badge: 'active', waiting: false });
+  assert.deepEqual(dutyStatusOf(duty('w', { awaiting_reply: 1 })), {
+    key: 'waiting', label: 'Waiting for reply', badge: 'waiting', waiting: true,
+  });
+  assert.deepEqual(dutyStatusOf(duty('w2', { awaiting_reply: true })), {
+    key: 'waiting', label: 'Waiting for reply', badge: 'waiting', waiting: true,
+  });
+  assert.deepEqual(dutyStatusOf(duty('p', { status: 'paused', awaiting_reply: 1 })), {
+    key: 'paused', label: 'Paused', badge: 'paused', waiting: false,
+  });
+  assert.deepEqual(dutyStatusOf(duty('d', { status: 'done', awaiting_reply: 1 })), {
+    key: 'done', label: 'Done', badge: 'done', waiting: false,
+  });
+  assert.deepEqual(dutyStatusOf(duty('x', { status: 'custom' })), {
+    key: 'custom', label: 'custom', badge: 'skipped', waiting: false,
+  });
+  assert.equal(dutyStatusOf(null).key, 'active');
+});
+
+test('sortDuties puts waiting-for-reply first, then active by next check, then paused, then done', () => {
+  const list = [
+    duty('done1', { status: 'done', updated_at: iso(5 * MIN) }),
+    duty('act-later', { next_check_at: new Date(NOW + 180 * MIN).toISOString() }),
+    duty('paused1', { status: 'paused', updated_at: iso(10 * MIN) }),
+    duty('wait-new', { awaiting_reply: 1, next_check_at: null, updated_at: iso(2 * MIN) }),
+    duty('act-soon', { next_check_at: new Date(NOW + 15 * MIN).toISOString() }),
+    duty('wait-old', { awaiting_reply: 1, next_check_at: null, updated_at: iso(40 * MIN) }),
+    duty('paused2', { status: 'paused', updated_at: iso(1 * MIN) }),
+  ];
+  const copy = list.slice();
+  const sorted = sortDuties(list);
+  assert.deepEqual(list, copy, 'input array is not mutated');
+  assert.deepEqual(sorted.map((d) => d.id), [
+    'wait-old', 'wait-new', 'act-soon', 'act-later', 'paused2', 'paused1', 'done1',
+  ]);
+  // Tie-break deterministically by id.
+  const tied = sortDuties([duty('b'), duty('a')]);
+  assert.deepEqual(tied.map((d) => d.id), ['a', 'b']);
+  assert.deepEqual(sortDuties(null), []);
+});
+
+test('formatRelativeNext formats due now, minutes, hours, days and invalid dates', () => {
+  const future = (ms) => new Date(NOW + ms).toISOString();
+  assert.equal(formatRelativeNext(iso(5 * MIN), NOW), 'due now');
+  assert.equal(formatRelativeNext(future(0), NOW), 'due now');
+  assert.equal(formatRelativeNext(future(30_000), NOW), 'in <1 min');
+  assert.equal(formatRelativeNext(future(15 * MIN), NOW), 'in 15 min');
+  assert.equal(formatRelativeNext(future(59 * MIN), NOW), 'in 59 min');
+  assert.equal(formatRelativeNext(future(60 * MIN), NOW), 'in 1 h');
+  assert.equal(formatRelativeNext(future(2 * 60 * MIN), NOW), 'in 2 h');
+  assert.equal(formatRelativeNext(future(23 * 60 * MIN), NOW), 'in 23 h');
+  assert.equal(formatRelativeNext(future(24 * 60 * MIN), NOW), 'in 1 d');
+  assert.equal(formatRelativeNext(future(3 * 24 * 60 * MIN), NOW), 'in 3 d');
+  assert.equal(formatRelativeNext(null, NOW), '—');
+  assert.equal(formatRelativeNext('not-a-date', NOW), '—');
+});
+
+test('formatDutyNextCheck handles running, waiting, paused, done and scheduled active duties', () => {
+  const future = (ms) => new Date(NOW + ms).toISOString();
+  assert.equal(formatDutyNextCheck(duty('a', { next_check_at: future(2 * 60 * MIN) }), NOW), 'in 2 h');
+  assert.equal(formatDutyNextCheck(duty('w', { awaiting_reply: 1, next_check_at: null }), NOW), 'waiting for reply');
+  assert.equal(formatDutyNextCheck(duty('p', { status: 'paused' }), NOW), 'paused');
+  assert.equal(formatDutyNextCheck(duty('d', { status: 'done' }), NOW), 'done');
+  assert.equal(formatDutyNextCheck(duty('r', { runs: [{ status: 'running' }] }), NOW), 'running now');
+  assert.equal(formatDutyNextCheck(null, NOW), '—');
+});
+
+test('isDutyRunning and dutyLastRunSummary inspect inline fields and runs arrays', () => {
+  assert.equal(isDutyRunning(duty('a')), false);
+  assert.equal(isDutyRunning(duty('a', { running: true })), true);
+  assert.equal(isDutyRunning(duty('a', { last_run: { status: 'running' } })), true);
+  assert.equal(isDutyRunning(duty('a', { runs: [{ status: 'running', summary: '' }, { status: 'ok', summary: 'Checked' }] })), true);
+  assert.equal(dutyLastRunSummary(duty('a', { last_run_summary: ' Triaged 3 issues ' })), 'Triaged 3 issues');
+  assert.equal(dutyLastRunSummary(duty('a', { last_run: { summary: 'All clear' } })), 'All clear');
+  assert.equal(dutyLastRunSummary(duty('a', { runs: [{ status: 'running', summary: '' }, { status: 'ok', summary: 'Previous summary' }] })), 'Previous summary');
+  assert.equal(dutyLastRunSummary(duty('a')), '');
+});
+
+test('orderDutyMessages sorts conversation oldest to newest with id tie-breaking', () => {
+  const msgs = [
+    { id: 3, at: iso(1 * MIN), direction: 'in', kind: 'message', text: 'Yes' },
+    { id: 1, at: iso(10 * MIN), direction: 'out', kind: 'message', text: 'Started' },
+    { id: 5, at: iso(5 * MIN), direction: 'out', kind: 'question', text: 'Second at same time' },
+    { id: 2, at: iso(5 * MIN), direction: 'out', kind: 'message', text: 'First at same time' },
+  ];
+  const ordered = orderDutyMessages(msgs);
+  assert.deepEqual(ordered.map((m) => m.id), [1, 2, 5, 3]);
+  assert.equal(msgs[0].id, 3, 'does not mutate input');
+  assert.deepEqual(orderDutyMessages(null), []);
+});
+
+test('dutyMessageMeta maps user vs duty roles and question/error kind markers', () => {
+  assert.deepEqual(dutyMessageMeta({ direction: 'in', kind: 'message' }), {
+    role: 'user', senderLabel: 'You', kind: 'message', kindLabel: null, kindMarker: '', badgeClass: '', itemClass: 'duty-msg user',
+  });
+  assert.deepEqual(dutyMessageMeta({ direction: 'out', kind: 'message' }), {
+    role: 'duty', senderLabel: 'Duty', kind: 'message', kindLabel: null, kindMarker: '', badgeClass: '', itemClass: 'duty-msg duty',
+  });
+  assert.deepEqual(dutyMessageMeta({ direction: 'out', kind: 'question' }), {
+    role: 'duty', senderLabel: 'Duty', kind: 'question', kindLabel: 'Question', kindMarker: '?', badgeClass: 'badge question', itemClass: 'duty-msg duty kind-question',
+  });
+  assert.deepEqual(dutyMessageMeta({ direction: 'out', kind: 'error' }), {
+    role: 'duty', senderLabel: 'Duty', kind: 'error', kindLabel: 'Error', kindMarker: '!', badgeClass: 'badge error', itemClass: 'duty-msg duty kind-error',
+  });
+});
+
+test('isDutiesApiMissing detects 404/501 from older crewboss and ignores other errors', () => {
+  assert.equal(isDutiesApiMissing({ status: 404, message: 'not found' }), true);
+  assert.equal(isDutiesApiMissing({ status: 501, message: 'not implemented' }), true);
+  assert.equal(isDutiesApiMissing(404), true);
+  assert.equal(isDutiesApiMissing(501), true);
+  assert.equal(isDutiesApiMissing(new Error('request failed (404)')), true);
+  assert.equal(isDutiesApiMissing(new Error('not found')), true);
+  assert.equal(isDutiesApiMissing({ status: 500, message: 'internal error' }), false);
+  assert.equal(isDutiesApiMissing({ status: 401, message: 'missing or invalid token' }), false);
+  assert.equal(isDutiesApiMissing({ status: 400, message: 'invalid duty status' }), false);
+  assert.equal(isDutiesApiMissing({ status: 403, message: 'not found' }), false);
+  assert.equal(isDutiesApiMissing(new Error('Failed to fetch')), false);
+  assert.equal(isDutiesApiMissing(null), false);
+});
+
+test('selectSceneDuties keeps active duties with waiting first, pulses waiting or running, and caps at MAX_DUTY_MARKERS', () => {
+  const duties = [
+    duty('p', { status: 'paused' }),
+    duty('d', { status: 'done' }),
+    duty('a1', { next_check_at: new Date(NOW + 30 * MIN).toISOString() }),
+    duty('r1', { next_check_at: new Date(NOW + 60 * MIN).toISOString(), runs: [{ status: 'running' }] }),
+    duty('w1', { awaiting_reply: 1, next_check_at: null }),
+  ];
+  const { items, hidden } = selectSceneDuties(duties);
+  assert.equal(hidden, 0);
+  assert.deepEqual(items.map((x) => [x.id, x.tone, x.pulsing]), [
+    ['w1', 'waiting', true],
+    ['a1', 'active', false],
+    ['r1', 'running', true],
+  ]);
+  const many = Array.from({ length: MAX_DUTY_MARKERS + 3 }, (_, i) => duty(`d${i}`));
+  const capped = selectSceneDuties(many);
+  assert.equal(capped.items.length, MAX_DUTY_MARKERS);
+  assert.equal(capped.hidden, 3);
 });

@@ -783,3 +783,177 @@ export function ceoHudLine(ceo) {
 export function ceoAgentSet(ceos, session) {
   return new Set(ceos.find((c) => c.session === session)?.agentIds ?? []);
 }
+
+// ---- Duties: ongoing goals (GET /api/duties) --------------------------------------------------
+
+export const MAX_DUTY_MARKERS = 8;
+
+const DUTY_STATUS_RANK = { waiting: 0, active: 1, paused: 2, done: 3 };
+
+/** Whether an error from GET /api/duties means the server is an older crewboss without duties (404 / 501). */
+export function isDutiesApiMissing(err) {
+  if (typeof err === 'number') return err === 404 || err === 501;
+  if (!err || typeof err !== 'object') return false;
+  if (Number.isFinite(err.status)) return err.status === 404 || err.status === 501;
+  return typeof err.message === 'string' && /\((404|501)\)|\bnot found\b|\bnot implemented\b/i.test(err.message);
+}
+
+/** Whether a duty currently has a run in progress. */
+export function isDutyRunning(duty) {
+  if (!duty || typeof duty !== 'object') return false;
+  if (duty.running === true) return true;
+  if (duty.last_run?.status === 'running') return true;
+  return Array.isArray(duty.runs) && duty.runs.some((r) => r?.status === 'running');
+}
+
+/**
+ * Display status and badge class for a duty. An active duty with `awaiting_reply` maps to
+ * `waiting` ("Waiting for reply"); paused and done keep their own status.
+ */
+export function dutyStatusOf(duty) {
+  if (!duty || typeof duty !== 'object') {
+    return { key: 'active', label: 'Active', badge: 'active', waiting: false };
+  }
+  if (duty.status === 'done') return { key: 'done', label: 'Done', badge: 'done', waiting: false };
+  if (duty.status === 'paused') return { key: 'paused', label: 'Paused', badge: 'paused', waiting: false };
+  if (duty.awaiting_reply) return { key: 'waiting', label: 'Waiting for reply', badge: 'waiting', waiting: true };
+  if (duty.status === 'active' || !duty.status) {
+    return { key: 'active', label: 'Active', badge: 'active', waiting: false };
+  }
+  return { key: String(duty.status), label: String(duty.status), badge: 'skipped', waiting: false };
+}
+
+/** Last run summary text from a duty (from inline fields or recent runs), or empty string. */
+export function dutyLastRunSummary(duty) {
+  if (!duty || typeof duty !== 'object') return '';
+  if (typeof duty.last_run_summary === 'string' && duty.last_run_summary.trim()) return duty.last_run_summary.trim();
+  if (typeof duty.last_run?.summary === 'string' && duty.last_run.summary.trim()) return duty.last_run.summary.trim();
+  if (Array.isArray(duty.runs)) {
+    for (const r of duty.runs) {
+      if (typeof r?.summary === 'string' && r.summary.trim()) return r.summary.trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * Sort duties for display: waiting-for-reply first (longest waiting first), then active
+ * (soonest next check first), then paused, then done (most recently updated first).
+ * Deterministic tie-breaking by id; does not mutate the input array.
+ */
+export function sortDuties(duties) {
+  if (!Array.isArray(duties)) return [];
+  const timeOr = (value, fallback) => {
+    const t = parseTime(value);
+    return Number.isFinite(t) ? t : fallback;
+  };
+  return duties
+    .filter((d) => d && typeof d === 'object')
+    .slice()
+    .sort((a, b) => {
+      const sa = dutyStatusOf(a).key;
+      const sb = dutyStatusOf(b).key;
+      const ra = DUTY_STATUS_RANK[sa] ?? 4;
+      const rb = DUTY_STATUS_RANK[sb] ?? 4;
+      if (ra !== rb) return ra - rb;
+      if (sa === 'waiting') {
+        const diff = timeOr(a.updated_at ?? a.created_at, Infinity) - timeOr(b.updated_at ?? b.created_at, Infinity);
+        if (diff) return diff;
+      } else if (sa === 'active') {
+        const diff = timeOr(a.next_check_at, Infinity) - timeOr(b.next_check_at, Infinity);
+        if (diff) return diff;
+        const created = timeOr(a.created_at, Infinity) - timeOr(b.created_at, Infinity);
+        if (created) return created;
+      } else {
+        const diff = timeOr(b.updated_at ?? b.created_at, -Infinity) - timeOr(a.updated_at ?? a.created_at, -Infinity);
+        if (diff) return diff;
+      }
+      return String(a.id ?? '').localeCompare(String(b.id ?? ''));
+    });
+}
+
+/**
+ * Relative time until a future ISO timestamp (e.g. "due now", "in <1 min", "in 15 min",
+ * "in 2 h", "in 3 d"). Invalid or missing values give "—".
+ */
+export function formatRelativeNext(value, now = Date.now()) {
+  const target = typeof value === 'number' ? value : parseTime(value);
+  if (!Number.isFinite(target) || !Number.isFinite(now)) return '—';
+  const diff = target - now;
+  if (diff <= 0) return 'due now';
+  if (diff < 60_000) return 'in <1 min';
+  const minutes = Math.round(diff / 60_000);
+  if (minutes < 60) return `in ${minutes} min`;
+  const hours = Math.round(diff / 3_600_000);
+  if (hours < 24) return `in ${hours} h`;
+  const days = Math.round(diff / 86_400_000);
+  return `in ${days} d`;
+}
+
+/** Human-readable next check text for a duty, accounting for running, waiting, paused and done states. */
+export function formatDutyNextCheck(duty, now = Date.now()) {
+  if (!duty || typeof duty !== 'object') return '—';
+  if (isDutyRunning(duty)) return 'running now';
+  const status = dutyStatusOf(duty);
+  if (status.waiting) return 'waiting for reply';
+  if (status.key === 'paused') return 'paused';
+  if (status.key === 'done') return 'done';
+  return formatRelativeNext(duty.next_check_at, now);
+}
+
+/** Order duty conversation messages oldest -> newest (by timestamp, ties by id). */
+export function orderDutyMessages(messages) {
+  if (!Array.isArray(messages)) return [];
+  return messages
+    .filter((m) => m && typeof m === 'object')
+    .slice()
+    .sort((a, b) => {
+      const ta = parseTime(a.at);
+      const tb = parseTime(b.at);
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      return (Number(a.id) || 0) - (Number(b.id) || 0);
+    });
+}
+
+/**
+ * Presentation metadata for a duty message: role ('user'|'duty'), sender label, kind marker
+ * for question/error, badge class and item CSS class.
+ */
+export function dutyMessageMeta(message) {
+  const role = message?.direction === 'in' ? 'user' : 'duty';
+  const senderLabel = role === 'user' ? 'You' : 'Duty';
+  const rawKind = message?.kind;
+  const kind = rawKind === 'question' || rawKind === 'error' ? rawKind : 'message';
+  const kindLabel = kind === 'question' ? 'Question' : kind === 'error' ? 'Error' : null;
+  const kindMarker = kind === 'question' ? '?' : kind === 'error' ? '!' : '';
+  const badgeClass = kind === 'question' ? 'badge question' : kind === 'error' ? 'badge error' : '';
+  const itemClass = `duty-msg ${role}${kind !== 'message' ? ` kind-${kind}` : ''}`;
+  return { role, senderLabel, kind, kindLabel, kindMarker, badgeClass, itemClass };
+}
+
+/**
+ * Active duties shown as markers on the office's duties console: waiting-for-reply first,
+ * then running/active, capped at `max`. Paused and done duties stay in the panel only.
+ */
+export function selectSceneDuties(duties, { max = MAX_DUTY_MARKERS } = {}) {
+  const active = sortDuties(duties).filter((d) => {
+    const k = dutyStatusOf(d).key;
+    return k === 'waiting' || k === 'active';
+  });
+  const cap = Math.max(0, max);
+  const items = active.slice(0, cap).map((duty) => {
+    const status = dutyStatusOf(duty);
+    const running = isDutyRunning(duty);
+    const tone = status.waiting ? 'waiting' : running ? 'running' : 'active';
+    return {
+      id: duty.id,
+      title: String(duty.title || duty.goal || duty.id || 'Duty'),
+      status,
+      running,
+      pulsing: status.waiting || running,
+      tone,
+      duty,
+    };
+  });
+  return { items, hidden: Math.max(0, active.length - items.length) };
+}

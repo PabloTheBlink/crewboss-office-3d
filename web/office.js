@@ -11,10 +11,10 @@
  * The pure decisions (who is drawn, numbering, desks, layout, labels, framing) are in logic.js.
  */
 import {
-  BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, ZONES_START_Z, assignSeats, appearanceOf,
-  ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, fitFontSize, fitPill, formatElapsed, frameBox, hashOf,
-  briefPulse, initialView, isTaskStale, layoutLabels, layoutZones, nudgeClearOf, parseTime, planZones, presentChildren, projectNameOf, projectNamesOf, roomSize, selectCeos, selectPeople,
-  signalPriority, signalsOf, viewAvoid, wallLayout, wholeBox, windowZs, zoneNameOf,
+  BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, MAX_DUTY_MARKERS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, ZONES_START_Z, assignSeats, appearanceOf,
+  ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, dutyLastRunSummary, dutyStatusOf, fitFontSize, fitPill, formatDutyNextCheck, formatElapsed, frameBox, hashOf,
+  briefPulse, initialView, isDutiesApiMissing, isTaskStale, layoutLabels, layoutZones, nudgeClearOf, parseTime, planZones, presentChildren, projectNameOf, projectNamesOf, roomSize, selectCeos, selectPeople, selectSceneDuties,
+  signalPriority, signalsOf, sortDuties, viewAvoid, wallLayout, wholeBox, windowZs, zoneNameOf,
 } from './logic.js';
 
 const THREE_URL = './vendor/three.module.js';
@@ -195,7 +195,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   renderer.toneMappingExposure = 0.95;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.domElement.setAttribute('aria-label', 'Office: 3D view of agents, tasks and routines');
+  renderer.domElement.setAttribute('aria-label', 'Office: 3D view of agents, tasks, routines and duties');
   renderer.domElement.setAttribute('role', 'img');
   cleanups.push(() => {
     renderer.dispose();
@@ -206,10 +206,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const hudStatus = el('div');
   const hudWorking = el('div', { class: 'working' });
   const hudCeos = el('div', { class: 'working ceos', hidden: true });
+  const hudDuties = el('div', { class: 'working duties', hidden: true });
   const views = el('div', { class: 'views' },
     el('button', { type: 'button', text: 'Busy zones', onclick: () => frameCamera('busy') }),
     el('button', { type: 'button', text: 'Whole office', onclick: () => frameCamera('all') }));
-  const hudBody = el('div', { class: 'hud-body' }, hudStatus, hudCeos, el('h2', { text: 'Working now' }), hudWorking, views, ui.menu());
+  const hudBody = el('div', { class: 'hud-body' }, hudStatus, hudCeos, hudDuties, el('h2', { text: 'Working now' }), hudWorking, views, ui.menu());
   const hudToggle = el('button', { type: 'button', class: 'hud-toggle', 'aria-controls': 'hud-body' });
   hudBody.id = 'hud-body';
   const setHudCollapsed = (collapsed, save = true) => {
@@ -610,6 +611,19 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     .map(([kind, style]) => [kind, keep(new THREE.MeshBasicMaterial({
       color: style.color, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
     }))]));
+  const dutyToneMaterials = {
+    waiting: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.issues, toneMapped: false })),
+    running: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.running, toneMapped: false })),
+    active: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.ok, toneMapped: false })),
+  };
+  const dutyRingMaterials = {
+    waiting: keep(new THREE.MeshBasicMaterial({
+      color: STATUS_COLORS.issues, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+    })),
+    running: keep(new THREE.MeshBasicMaterial({
+      color: STATUS_COLORS.running, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+    })),
+  };
 
   const colorCache = new Map();
   /** One shared material per colour (shirts, skin, hair). */
@@ -812,6 +826,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const windows = new THREE.Group();
   scene.add(floor, backWall, leftWall, rightWall, skirtBack, skirtLeft, skirtRight, windows);
   let shelf = null; // the bookshelf on the left wall, moved with it
+  let dutyDesk = null; // the duties console on the left wall, moved with it
   let lounge = null; // the break corner, beside the zones (applyData places it)
   let wallReady = false; // the things on the back wall exist (they are placed by placeWall)
 
@@ -975,6 +990,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     for (const z of windowZs(-1, d)) buildWindow(-1, z);
     for (const z of windowZs(1, d)) buildWindow(1, z);
     if (shelf) shelf.position.x = -w / 2 + 0.6;
+    if (dutyDesk) dutyDesk.position.x = -w / 2 + 0.9;
     if (wallReady) placeWall(w);
     sun.position.set(-w / 2 + 4, 26, d * 0.6);
     sun.target.position.set(0, 0, d * 0.45);
@@ -1127,6 +1143,92 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       }
     }
   });
+
+  // Duties: a modest side console along the left wall, holding one small marker per active duty.
+  const dutyPlate = addLabel('plate', 22, 30, 70);
+  dutyPlate.setPlate('Duties', 'ongoing goals');
+  const dutyMarkersGroup = new THREE.Group();
+  const dutyMarkers = new Map(); // duty id -> {group, beacon, ring, item, phase}
+  {
+    dutyDesk = new THREE.Group();
+    const wood = std('#b08560');
+    dutyDesk.add(
+      box(4.4, 0.06, 0.9, mat.deskTop, 0, 0.78, 0),
+      box(4.4, 0.12, 0.06, wood, 0, 0.87, -0.42),
+    );
+    for (const [lx, lz] of [[-2.05, -0.36], [2.05, -0.36], [-2.05, 0.36], [2.05, 0.36]]) {
+      const leg = mesh(geo.deskLeg, mat.metal);
+      leg.position.set(lx, 0.39, lz);
+      dutyDesk.add(leg);
+    }
+    dutyDesk.position.set(-room.w / 2 + 0.9, 0, 5.4);
+    dutyDesk.rotation.y = Math.PI / 2;
+    dutyDesk.userData.pick = { type: 'duties' };
+    dutyPlate.sprite.position.set(0, 2.55, 0);
+    dutyDesk.add(dutyPlate.sprite, dutyMarkersGroup);
+    scene.add(dutyDesk);
+  }
+  const dutyPlinthMat = std('#b08560');
+  const dutyCardMat = std('#fbf7f0', { roughness: 0.9 });
+  function makeDutyMarker(item) {
+    const group = new THREE.Group();
+    const plinth = box(0.32, 0.05, 0.28, dutyPlinthMat, 0, 0.025, 0);
+    const card = box(0.28, 0.2, 0.03, dutyCardMat, 0, 0.14, -0.05);
+    card.rotation.x = -0.22;
+    const stripe = box(0.2, 0.025, 0.034, mat.dark, 0, 0.16, -0.05);
+    stripe.rotation.x = -0.22;
+    const beacon = new THREE.Mesh(geo.mark, dutyToneMaterials[item.tone] ?? dutyToneMaterials.active);
+    beacon.scale.setScalar(0.36);
+    beacon.position.set(0, 0.42, 0);
+    const ring = decor(new THREE.Mesh(geo.signalRing, dutyRingMaterials.waiting));
+    ring.rotation.x = -Math.PI / 2;
+    ring.scale.setScalar(0.26);
+    ring.position.set(0, 0.055, 0);
+    ring.visible = false;
+    group.add(plinth, card, stripe, beacon, ring);
+    group.userData.pick = { type: 'duty', id: item.id };
+    return { group, beacon, ring, item, phase: (hashOf(item.id) % 100) / 16 };
+  }
+  function updateDutyMarkers() {
+    const supported = state.dutiesSupported;
+    dutyDesk.visible = supported;
+    dutyPlate.enabled = supported;
+    if (!supported) return;
+    const { items, hidden } = selectSceneDuties(state.duties, { max: MAX_DUTY_MARKERS });
+    const keptIds = new Set(items.map((item) => item.id));
+    for (const [id, marker] of [...dutyMarkers]) {
+      if (!keptIds.has(id)) {
+        dutyMarkersGroup.remove(marker.group);
+        dutyMarkers.delete(id);
+      }
+    }
+    const step = 0.5;
+    const startX = -((items.length - 1) * step) / 2;
+    items.forEach((item, index) => {
+      let marker = dutyMarkers.get(item.id);
+      if (!marker) {
+        marker = makeDutyMarker(item);
+        dutyMarkersGroup.add(marker.group);
+        dutyMarkers.set(item.id, marker);
+      }
+      marker.item = item;
+      marker.group.position.set(startX + index * step, 0.81, 0.04);
+      marker.beacon.material = dutyToneMaterials[item.tone] ?? dutyToneMaterials.active;
+      marker.beacon.position.y = item.pulsing ? 0.44 : 0.38;
+      marker.ring.visible = item.pulsing;
+      if (item.pulsing) marker.ring.material = dutyRingMaterials[item.tone] ?? dutyRingMaterials.waiting;
+      if (reducedMotion) {
+        marker.ring.scale.setScalar(0.26);
+        marker.beacon.rotation.y = 0;
+      }
+    });
+    const waitingCount = items.filter((item) => item.status.waiting).length;
+    dutyPlate.setPlate('Duties', waitingCount
+      ? `${waitingCount} waiting`
+      : items.length
+        ? `${items.length} active${hidden ? ` (+${hidden})` : ''}`
+        : 'ongoing goals');
+  }
 
   // A break bay: rectangular rug matching the zone grid, sofa, armchair, coffee table, coffee counter and plant. Pure decoration.
   lounge = new THREE.Group();
@@ -1964,7 +2066,9 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   // ---- Applying data -----------------------------------------------------------------------
   const state = {
-    tasks: [], runs: [], routines: [], projects: [], presence: [], events: [], tasksError: null, updated: null, error: null, hiddenZones: 0,
+    tasks: [], runs: [], routines: [], duties: [], projects: [], presence: [], events: [],
+    tasksError: null, dutiesError: null, dutiesSupported: ui.isDutiesSupported ? ui.isDutiesSupported() : true,
+    updated: null, error: null, hiddenZones: 0,
   };
   const MAX_EVENTS = 400; // the latest run events kept for signalsOf
 
@@ -2062,6 +2166,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
     updatePostits(tasks, projectNames);
     updateCalendar(routines);
+    updateDutyMarkers();
     applyCeos();
     updateHud();
   }
@@ -2128,19 +2233,41 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const open = state.tasks.filter((t) => t.status !== 'done').length;
     const stale = state.tasks.filter((t) => isTaskStale(t)).length;
     const running = state.runs.filter((r) => r.status === 'running' && !r.dry_run).length;
+    const sceneDuties = state.dutiesSupported ? selectSceneDuties(state.duties, { max: state.duties.length || MAX_DUTY_MARKERS }).items : [];
+    const activeDuties = sceneDuties.length;
+    const waitingDuties = sceneDuties.filter((item) => item.status.waiting);
+    const attentionDuties = sceneDuties.filter((item) => item.pulsing);
+    const dutyPart = state.dutiesSupported
+      ? ` · ${activeDuties} active dut${activeDuties === 1 ? 'y' : 'ies'}${waitingDuties.length ? ` (${waitingDuties.length} waiting)` : ''}`
+      : '';
     const legend = Object.entries(STATUS_COLORS).filter(([s]) => s !== 'skipped').map(([status, color]) => {
       const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
       dot.style.background = color;
       return el('span', {}, dot, STATUS_TEXT[status]);
     });
     hudStatus.replaceChildren(...presentChildren([
-      el('div', { text: `${running} working · ${open} open task${open === 1 ? '' : 's'} · ${stale} stale · ${state.routines.length} routine${state.routines.length === 1 ? '' : 's'}` }),
+      el('div', { text: `${running} working · ${open} open task${open === 1 ? '' : 's'} · ${stale} stale · ${state.routines.length} routine${state.routines.length === 1 ? '' : 's'}${dutyPart}` }),
       state.hiddenZones ? el('div', { text: `${state.hiddenZones} more project(s) not shown` }) : null,
       state.tasksError ? el('div', { text: `Tasks: ${state.tasksError}` }) : null,
+      state.dutiesError ? el('div', { text: `Duties: ${state.dutiesError}` }) : null,
       el('div', { text: state.error ? `Update failed: ${state.error}` : `Updated ${state.updated ? state.updated.toLocaleTimeString() : '…'}` }),
       el('div', { class: 'legend' }, legend),
       el('div', { class: 'hint', text: 'Drag to orbit · scroll to zoom · hover or click any item.' }),
     ]));
+    hudDuties.hidden = !attentionDuties.length;
+    hudDuties.replaceChildren(...presentChildren(attentionDuties.map((item) => {
+      const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
+      dot.style.background = item.tone === 'waiting' ? STATUS_COLORS.issues : STATUS_COLORS.running;
+      const mark = item.tone === 'waiting'
+        ? el('span', { class: 'signal', text: '?', title: 'Waiting for reply' })
+        : el('span', { class: 'time', text: 'running' });
+      if (item.tone === 'waiting') mark.style.color = STATUS_COLORS.issues;
+      return el('button', {
+        type: 'button',
+        class: 'who',
+        onclick: () => ui.open('duty', item.id),
+      }, dot, el('span', { text: `Duty · ${truncate(item.title, 26)}` }), mark);
+    })));
     hudCeos.hidden = !ceoList.length;
     hudCeos.replaceChildren(...presentChildren([
       ...ceoList.map((c) => {
@@ -2221,7 +2348,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     again = false;
     try {
       const since = state.events.length ? state.events[state.events.length - 1].id : 0;
-      const [tasks, runs, routines, projects, presence, events] = await Promise.all([
+      const [tasks, runs, routines, projects, presence, events, duties] = await Promise.all([
         api('GET', `/tasks?done_since=${localDateParam()}`).then((list) => {
           state.tasksError = null;
           return list;
@@ -2241,10 +2368,40 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
           if (err instanceof Unauthorized) throw err;
           return []; // without events, nobody signals
         }),
+        state.dutiesSupported
+          ? api('GET', '/duties').then(async (list) => {
+            state.dutiesError = null;
+            const arr = Array.isArray(list) ? list : [];
+            const active = sortDuties(arr).filter((d) => d?.status === 'active').slice(0, MAX_DUTY_MARKERS);
+            if (!active.length) return arr;
+            const details = new Map();
+            await Promise.all(active.map(async (d) => {
+              try {
+                details.set(d.id, await api('GET', `/duties/${encodeURIComponent(d.id)}`));
+              } catch {
+                // keep the list entry if one detail lookup fails
+              }
+            }));
+            return arr.map((d) => {
+              const full = details.get(d.id);
+              return full ? { ...d, runs: full.runs, messages: full.messages } : d;
+            });
+          }).catch((err) => {
+            if (err instanceof Unauthorized) throw err;
+            if (isDutiesApiMissing(err)) {
+              state.dutiesSupported = false;
+              state.dutiesError = null;
+              ui.setDutiesSupported?.(false);
+              return [];
+            }
+            state.dutiesError = err.message;
+            return state.duties;
+          })
+          : Promise.resolve([]),
       ]);
       if (stopped) return;
       const allEvents = [...state.events, ...(Array.isArray(events) ? events : [])].slice(-MAX_EVENTS);
-      Object.assign(state, { tasks, runs, routines, projects, presence, events: allEvents, updated: new Date(), error: null });
+      Object.assign(state, { tasks, runs, routines, duties, projects, presence, events: allEvents, updated: new Date(), error: null });
       applyData();
     } catch (err) {
       if (err instanceof Unauthorized) {
@@ -2320,6 +2477,27 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     tip.style.top = `${Math.max(8, y)}px`;
   }
 
+  function showDutyTip(marker, event) {
+    const { item } = marker;
+    const { duty } = item;
+    const info = dutyStatusOf(duty);
+    const summary = dutyLastRunSummary(duty);
+    const nextText = formatDutyNextCheck(duty, Date.now());
+    tip.replaceChildren(...presentChildren([
+      el('div', { class: 'tip-title', text: truncate(item.title, 80) }),
+      el('div', { text: `${info.label}${item.running ? ' · running now' : ''} · ${duty.mode} mode` }),
+      el('div', { class: 'tip-muted', text: `Next check: ${nextText}` }),
+      summary ? el('div', { class: 'tip-muted', text: truncate(summary, 140) }) : null,
+      el('div', { class: 'tip-muted', text: 'Click to open duty.' }),
+    ]));
+    tip.hidden = false;
+    const rect = root.getBoundingClientRect();
+    const x = Math.min(event.clientX - rect.left + 16, rect.width - tip.offsetWidth - 8);
+    const y = Math.min(event.clientY - rect.top + 16, rect.height - tip.offsetHeight - 8);
+    tip.style.left = `${Math.max(8, x)}px`;
+    tip.style.top = `${Math.max(8, y)}px`;
+  }
+
   const onPointerDown = (event) => {
     downAt = [event.clientX, event.clientY];
     userMoved = true;
@@ -2348,8 +2526,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       renderer.domElement.style.cursor = pick ? 'pointer' : 'grab';
       const person = pick?.type === 'run' ? people.get(pick.id) : null;
       const ceo = pick?.type === 'ceo' ? ceos.get(pick.id) : null;
+      const dutyMarker = pick?.type === 'duty' ? dutyMarkers.get(pick.id) : null;
       if (person) showTip(person, event);
       else if (ceo) showCeoTip(ceo, event);
+      else if (dutyMarker) showDutyTip(dutyMarker, event);
       else tip.hidden = true;
       setHoveredPerson(person ? person.id : null);
       const marked = ceo ? ceo.c.session : null;
@@ -2496,6 +2676,13 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         }
       }
       mat.halo.opacity = 0.5 + Math.sin(t * 5) * 0.25;
+      for (const marker of dutyMarkers.values()) {
+        if (!marker.item.pulsing) continue;
+        const ph = marker.phase;
+        marker.beacon.position.y = 0.44 + Math.sin(t * 3.2 + ph) * 0.055;
+        marker.beacon.rotation.y = t * 1.5;
+        marker.ring.scale.setScalar(0.26 * (1 + Math.sin(t * 4.2 + ph) * 0.16));
+      }
       for (const texture of codeTextures) texture.offset.y -= dt * 0.06;
       rackLights.forEach((light, i) => { light.visible = Math.sin(t * (2 + i * 0.7) + i) > -0.6; });
     }
@@ -2550,6 +2737,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   cleanups.push(ui.onChange(() => poll()));
   drawBoardHeader({});
   updateCalendar([]);
+  updateDutyMarkers();
   updateHud();
   if (!document.hidden) startLoop();
   poll();

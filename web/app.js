@@ -4,7 +4,10 @@
  * when you click its objects or the menu. Without WebGL (or if Three.js cannot load) the same
  * panels are shown as a plain page, so crewboss is never unusable.
  */
-import { presentChildren, projectNameOf, projectNamesOf } from './logic.js';
+import {
+  dutyLastRunSummary, dutyMessageMeta, dutyStatusOf, formatDutyNextCheck, isDutiesApiMissing,
+  isDutyRunning, orderDutyMessages, parseTime, presentChildren, projectNameOf, projectNamesOf, sortDuties,
+} from './logic.js';
 
 const main = document.getElementById('main');
 const statusBox = document.getElementById('status');
@@ -12,10 +15,21 @@ const statusBox = document.getElementById('status');
 const STATUS_LABELS = { open: 'Open', in_progress: 'In progress', done: 'Done' };
 const PRIORITIES = ['high', 'medium', 'low'];
 /** The menu: panels reachable from the office HUD and the plain page. */
-const MENU = [['tasks', 'Tasks'], ['newTask', 'New task'], ['routines', 'Routines'], ['runs', 'Runs'], ['reports', 'Reports'], ['memory', 'Memory']];
+const MENU = [
+  ['tasks', 'Tasks'], ['newTask', 'New task'], ['routines', 'Routines'], ['duties', 'Duties'],
+  ['runs', 'Runs'], ['reports', 'Reports'], ['memory', 'Memory'],
+];
 let uid = 0;
+let dutiesSupported = true;
+const dutyMenuButtons = new Set();
 
 class Unauthorized extends Error {}
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 
 /** Create an element: el('button', {class: 'x', onclick: fn, text: 'Hi'}, child...). */
 function el(tag, attrs = {}, ...children) {
@@ -65,7 +79,7 @@ async function api(method, path, body) {
   const res = await fetch(`/api${path}`, init);
   const data = await res.json().catch(() => ({}));
   if (res.status === 401) throw new Unauthorized();
-  if (!res.ok) throw new Error(data.error || `request failed (${res.status})`);
+  if (!res.ok) throw new ApiError(data.error || `request failed (${res.status})`, res.status);
   return data;
 }
 
@@ -124,10 +138,11 @@ function show(title, ...content) {
 }
 
 // Each panel has an address in the hash, so links and the Back button work:
-// #tasks?project=P&status=S, #newTask?project=P, #task/ID, #routines, #runs?kind=K, #run/ID,
-// #reports, #report/ID, #ceo/SESSION, #memory?q=Q&scope=S. No hash: no panel (the plain page shows tasks).
-const QUERY_ARGS = { tasks: ['project', 'status'], newTask: ['project'], runs: ['kind'], memory: ['q', 'scope'] };
-const ID_PANELS = ['task', 'run', 'report', 'ceo'];
+// #tasks?project=P&status=S, #newTask?project=P, #task/ID, #routines, #duties?status=S, #duty/ID,
+// #runs?kind=K, #run/ID, #reports, #report/ID, #ceo/SESSION, #memory?q=Q&scope=S.
+// No hash: no panel (the plain page shows tasks).
+const QUERY_ARGS = { tasks: ['project', 'status'], newTask: ['project'], duties: ['status'], runs: ['kind'], memory: ['q', 'scope'] };
+const ID_PANELS = ['task', 'run', 'report', 'ceo', 'duty'];
 const ARG_DEFAULTS = { status: 'all' };
 
 function toHash(name, args) {
@@ -168,8 +183,29 @@ function closePanel() {
 
 let renderSeq = 0;
 
+/** Quietly hide or show the Duties entry when talking to an older crewboss without /api/duties. */
+function setDutiesSupported(available) {
+  dutiesSupported = Boolean(available);
+  for (const btn of [...dutyMenuButtons]) {
+    if (!btn.isConnected) {
+      dutyMenuButtons.delete(btn);
+      continue;
+    }
+    btn.hidden = !dutiesSupported;
+  }
+  if (!dutiesSupported && (current?.[0] === 'duties' || current?.[0] === 'duty')) {
+    if (host?.closable) closePanel();
+    else render('tasks');
+  }
+}
+
 /** Draw a panel; a response that arrives after a newer panel was asked for is dropped. */
 async function render(name, ...args) {
+  if ((name === 'duties' || name === 'duty') && !dutiesSupported) {
+    if (host?.closable) closePanel();
+    else if (host) render('tasks');
+    return;
+  }
   const panel = PANELS[name];
   if (!panel || !host) return;
   current = [name, ...args];
@@ -179,12 +215,18 @@ async function render(name, ...args) {
     const [title, ...content] = await panel(...args);
     if (seq === renderSeq) show(title, ...content);
   } catch (err) {
-    if (seq === renderSeq) showError(err);
+    if (seq !== renderSeq) return;
+    if (name === 'duties' && isDutiesApiMissing(err)) {
+      setDutiesSupported(false);
+      return;
+    }
+    showError(err);
   }
 }
 
-/** Open a panel by name (tasks, newTask, task, routines, runs, run, reports, report, memory) and put it in the hash. */
+/** Open a panel by name (tasks, newTask, task, routines, duties, duty, runs, run, reports, report, memory) and put it in the hash. */
 async function open(name, ...args) {
+  if ((name === 'duties' || name === 'duty') && !dutiesSupported) return;
   if (!PANELS[name]) return;
   const hash = toHash(name, args);
   if (location.hash !== hash) history.pushState(null, '', hash);
@@ -364,6 +406,439 @@ async function showRoutines() {
           el('button', { type: 'button', onclick: () => open('run', last.id), text: 'Details' }))
         : el('p', { class: 'muted', text: 'Never run.' }));
   }))];
+}
+
+// ---- Duties -------------------------------------------------------------------------------
+
+const DUTY_POLL_MS = 5000;
+const DUTY_STATUS_FILTER = { all: 'All', active: 'Active', paused: 'Paused', done: 'Done' };
+
+function dutyBadge(duty) {
+  const info = dutyStatusOf(duty);
+  return el('span', { class: `badge ${info.badge}`, text: info.label });
+}
+
+/** Enrich listed duties with their latest run summary and running state when not already present. */
+async function enrichDuties(duties) {
+  const list = Array.isArray(duties) ? duties : [];
+  const targets = list.filter((d) => !Array.isArray(d.runs) && !d.last_run_summary && (d.last_run_at || d.status === 'active')).slice(0, 20);
+  if (!targets.length) return list;
+  const details = new Map();
+  await Promise.all(targets.map(async (d) => {
+    try {
+      const full = await api('GET', `/duties/${encodeURIComponent(d.id)}`);
+      details.set(d.id, full);
+    } catch {
+      // keep the summary row even if one detail lookup fails
+    }
+  }));
+  return list.map((d) => {
+    const full = details.get(d.id);
+    return full ? { ...d, runs: full.runs, messages: full.messages } : d;
+  });
+}
+
+function dutyCard(duty, projectNames, now) {
+  const info = dutyStatusOf(duty);
+  const running = isDutyRunning(duty);
+  const summary = dutyLastRunSummary(duty);
+  const nextText = formatDutyNextCheck(duty, now);
+  return el('button', {
+    type: 'button',
+    class: `card duty-card${info.waiting ? ' duty-waiting' : ''}`,
+    onclick: () => open('duty', duty.id),
+  },
+  el('span', { class: 'head-line' },
+    el('span', { class: 'title', text: duty.title }),
+    el('span', { class: 'badge-group' },
+      dutyBadge(duty),
+      running ? el('span', { class: 'badge running', text: 'Running' }) : null)),
+  el('span', { class: 'meta' },
+    el('span', { class: 'duty-mode', text: `${duty.mode} mode` }),
+    el('span', { text: `Next check: ${nextText}` }),
+    duty.project ? el('span', { text: `Project ${projectNameOf(duty.project, projectNames)}` }) : null,
+    duty.persona ? el('span', { text: `Persona ${duty.persona}` }) : null),
+  running
+    ? el('span', { class: 'duty-summary', text: summary ? `Run in progress… Last: ${summary}` : 'Run in progress…' })
+    : summary
+      ? el('span', { class: 'duty-summary muted', text: summary })
+      : el('span', { class: 'duty-summary muted', text: duty.last_run_at ? `Last run ${formatTime(duty.last_run_at)}` : 'Never run.' }));
+}
+
+async function showDuties(status = 'all') {
+  const query = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
+  const [rawDuties, projectNames] = await Promise.all([
+    api('GET', `/duties${query}`),
+    projectsMap().catch(() => new Map()),
+  ]);
+  const initialDuties = await enrichDuties(rawDuties);
+
+  const formError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
+  const setFormError = (msg) => {
+    formError.textContent = msg || '';
+    formError.hidden = !msg;
+  };
+  const goalInput = el('textarea', { required: true, rows: 3, placeholder: 'Describe the ongoing goal…' });
+  const titleInput = el('input', { autocomplete: 'off', placeholder: 'Optional short title (derived from goal if blank)' });
+  const modeSelect = el('select', {}, options(['read', 'write'], 'read', {
+    read: 'Read (investigate & propose)',
+    write: 'Write (may make changes)',
+  }));
+  const submitBtn = el('button', { type: 'submit', class: 'primary', text: 'Create duty' });
+  const createForm = el('form', {
+    class: 'form',
+    onsubmit: async (e) => {
+      e.preventDefault();
+      setFormError('');
+      const goal = goalInput.value.trim();
+      const title = titleInput.value.trim();
+      if (!goal) {
+        setFormError('Goal is required.');
+        goalInput.focus();
+        return;
+      }
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Creating…';
+      try {
+        const body = { goal, mode: modeSelect.value };
+        if (title) body.title = title;
+        const created = await api('POST', '/duties', body);
+        toast(`Duty "${created.title}" created`);
+        changed();
+        await open('duty', created.id);
+      } catch (err) {
+        setFormError(err.message);
+        showError(err);
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Create duty';
+      }
+    },
+  },
+  formError,
+  field('Goal', goalInput),
+  el('div', { class: 'row' }, field('Title (optional)', titleInput), field('Mode', modeSelect)),
+  el('div', { class: 'actions' }, submitBtn));
+
+  const statusSelect = el('select', { onchange: () => open('duties', statusSelect.value) },
+    options(Object.keys(DUTY_STATUS_FILTER), status || 'all', DUTY_STATUS_FILTER));
+
+  const pollError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
+  const listWrap = el('div', { class: 'stack' });
+  const renderList = (duties) => {
+    const now = Date.now();
+    const sorted = sortDuties(duties);
+    listWrap.replaceChildren(sorted.length
+      ? el('ul', { class: 'list' }, sorted.map((d) => el('li', {}, dutyCard(d, projectNames, now))))
+      : el('p', { class: 'muted', text: status && status !== 'all' ? `No ${status} duties.` : 'No duties yet.' }));
+  };
+  renderList(initialDuties);
+
+  const poll = setInterval(async () => {
+    if (!listWrap.isConnected) {
+      clearInterval(poll);
+      return;
+    }
+    if (document.hidden) return;
+    try {
+      const fresh = await enrichDuties(await api('GET', `/duties${query}`));
+      if (!listWrap.isConnected) return;
+      pollError.hidden = true;
+      pollError.textContent = '';
+      renderList(fresh);
+    } catch (err) {
+      if (err instanceof Unauthorized) {
+        clearInterval(poll);
+        showError(err);
+        return;
+      }
+      if (isDutiesApiMissing(err)) {
+        clearInterval(poll);
+        setDutiesSupported(false);
+        return;
+      }
+      pollError.textContent = `Could not refresh duties: ${err.message}`;
+      pollError.hidden = false;
+    }
+  }, DUTY_POLL_MS);
+
+  return ['Duties',
+    el('details', { class: 'panel' }, el('summary', { text: 'New duty' }), createForm),
+    el('div', { class: 'toolbar' }, field('Status', statusSelect)),
+    pollError,
+    listWrap];
+}
+
+function dutyMessageItem(msg) {
+  const meta = dutyMessageMeta(msg);
+  return el('li', { class: meta.itemClass },
+    el('div', { class: 'meta' },
+      el('strong', { text: meta.senderLabel }),
+      meta.kindLabel ? el('span', { class: meta.badgeClass, text: `${meta.kindMarker} ${meta.kindLabel}` }) : null,
+      el('span', { text: formatTime(msg.at) }),
+      meta.role === 'user' ? el('span', { class: 'muted', text: msg.read_at ? 'read' : 'unread' }) : null),
+    el('p', { class: 'duty-msg-text', text: msg.text }));
+}
+
+function dutyRunItem(run) {
+  const started = parseTime(run.started_at);
+  const finished = parseTime(run.finished_at);
+  const duration = Number.isFinite(started) && Number.isFinite(finished) ? formatDuration(finished - started) : null;
+  const actions = Array.isArray(run.actions) ? run.actions.filter(Boolean) : [];
+  return el('li', { class: 'item' },
+    el('div', { class: 'head' },
+      el('div', { class: 'meta' },
+        badge(run.status),
+        el('span', { text: formatTime(run.started_at) }),
+        duration ? el('span', { text: duration }) : null)),
+    el('p', {
+      class: run.summary ? '' : 'muted',
+      text: run.summary || (run.status === 'running' ? 'Run in progress…' : 'No summary.'),
+    }),
+    actions.length
+      ? el('ul', { class: 'duty-actions-list' }, actions.map((action) => el('li', { text: action })))
+      : null);
+}
+
+async function showDuty(id) {
+  const encoded = encodeURIComponent(id);
+  const [initialDuty, initialMessages, projectNames] = await Promise.all([
+    api('GET', `/duties/${encoded}`),
+    api('GET', `/duties/${encoded}/messages?limit=200`).catch(() => null),
+    projectsMap().catch(() => new Map()),
+  ]);
+
+  let duty = initialDuty;
+  let messages = Array.isArray(initialMessages) ? initialMessages : (initialDuty.messages ?? []);
+
+  const rootWrap = el('div', { class: 'stack' });
+  const errorBanner = el('div', { class: 'inline-error', role: 'alert', hidden: true });
+  const setError = (msg) => {
+    errorBanner.textContent = msg || '';
+    errorBanner.hidden = !msg;
+  };
+
+  const statusWrap = el('div', { class: 'stack-tight' });
+  const toggleBtn = el('button', { type: 'button' });
+  const runBtn = el('button', { type: 'button', class: 'primary' });
+  const deleteBtn = el('button', { type: 'button', class: 'danger', text: 'Delete' });
+  const cancelDeleteBtn = el('button', { type: 'button', text: 'Cancel' });
+  const confirmDeleteBtn = el('button', { type: 'button', class: 'danger', text: 'Confirm delete' });
+  const confirmBar = el('div', { class: 'confirm-bar', role: 'region', 'aria-label': 'Confirm delete', hidden: true },
+    el('span', { text: 'Delete this duty and all its runs and messages?' }),
+    el('div', { class: 'actions' }, cancelDeleteBtn, confirmDeleteBtn));
+
+  const settingsWrap = el('div');
+  const messagesWrap = el('div');
+  const runsWrap = el('div');
+
+  const syncView = () => {
+    const now = Date.now();
+    const info = dutyStatusOf(duty);
+    const running = isDutyRunning(duty);
+    const nextText = formatDutyNextCheck(duty, now);
+
+    statusWrap.replaceChildren(...presentChildren([
+      el('p', { class: 'meta' },
+        dutyBadge(duty),
+        running ? el('span', { class: 'badge running', text: 'Running' }) : null,
+        el('span', { text: `${duty.mode} mode` }),
+        el('span', { text: `Next check: ${nextText}`, title: duty.next_check_at ? formatTime(duty.next_check_at) : '' }),
+        el('span', { text: `ID ${duty.id}` })),
+      info.waiting
+        ? el('div', { class: 'duty-callout', role: 'status' },
+          'Waiting for your reply. Scheduled checks resume as soon as you answer below.')
+        : null,
+    ]));
+
+    toggleBtn.textContent = duty.status === 'active' ? 'Pause' : 'Resume';
+    toggleBtn.disabled = false;
+    runBtn.disabled = running;
+    runBtn.textContent = running ? 'Running…' : 'Run now';
+
+    const settings = [
+      ['Mode', duty.mode],
+      ['Size', duty.size || 'automatic'],
+      ['Persona', duty.persona || 'none'],
+      ['Project', duty.project ? projectNameOf(duty.project, projectNames) : 'none'],
+      ['Assignee', duty.assignee || 'none'],
+      ['Next check', duty.next_check_at && !info.waiting && duty.status === 'active'
+        ? `${nextText} (${formatTime(duty.next_check_at)})`
+        : nextText],
+      ['Last run', duty.last_run_at ? formatTime(duty.last_run_at) : 'never'],
+      ['Created', formatTime(duty.created_at)],
+    ];
+    settingsWrap.replaceChildren(el('dl', { class: 'duty-settings' },
+      settings.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: String(v) })])));
+
+    const ordered = orderDutyMessages(messages);
+    messagesWrap.replaceChildren(ordered.length
+      ? el('ul', { class: 'list duty-messages' }, ordered.map(dutyMessageItem))
+      : el('p', { class: 'muted', text: 'No messages yet.' }));
+
+    const runs = Array.isArray(duty.runs) ? duty.runs : [];
+    runsWrap.replaceChildren(runs.length
+      ? el('ul', { class: 'list' }, runs.map(dutyRunItem))
+      : el('p', { class: 'muted', text: 'No runs yet.' }));
+  };
+
+  const refreshDuty = async ({ silent = false } = {}) => {
+    try {
+      const [nextDuty, nextMessages] = await Promise.all([
+        api('GET', `/duties/${encoded}`),
+        api('GET', `/duties/${encoded}/messages?limit=200`).catch(() => null),
+      ]);
+      if (!rootWrap.isConnected) return;
+      duty = nextDuty;
+      messages = Array.isArray(nextMessages) ? nextMessages : (nextDuty.messages ?? []);
+      setError('');
+      syncView();
+    } catch (err) {
+      if (err instanceof Unauthorized) {
+        showError(err);
+        return;
+      }
+      if (!silent) {
+        setError(err.message);
+        showError(err);
+      } else if (err.status === 404) {
+        setError('This duty no longer exists.');
+      }
+    }
+  };
+
+  toggleBtn.addEventListener('click', async () => {
+    const action = duty.status === 'active' ? 'pause' : 'resume';
+    setError('');
+    toggleBtn.disabled = true;
+    toggleBtn.textContent = action === 'pause' ? 'Pausing…' : 'Resuming…';
+    try {
+      const updated = await api('POST', `/duties/${encoded}/${action}`, {});
+      duty = { ...duty, ...updated };
+      syncView();
+      toast(action === 'pause' ? 'Duty paused' : 'Duty resumed');
+      changed();
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+      syncView();
+    }
+  });
+
+  runBtn.addEventListener('click', async () => {
+    setError('');
+    runBtn.disabled = true;
+    runBtn.textContent = 'Starting…';
+    try {
+      await api('POST', `/duties/${encoded}/run`, {});
+      toast('Duty run started');
+      changed();
+      setTimeout(() => { if (rootWrap.isConnected) refreshDuty({ silent: true }); }, 1200);
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+      syncView();
+    }
+  });
+
+  deleteBtn.addEventListener('click', () => {
+    confirmBar.hidden = false;
+    cancelDeleteBtn.focus();
+  });
+  cancelDeleteBtn.addEventListener('click', () => {
+    confirmBar.hidden = true;
+    deleteBtn.focus();
+  });
+  confirmDeleteBtn.addEventListener('click', async () => {
+    setError('');
+    confirmDeleteBtn.disabled = true;
+    confirmDeleteBtn.textContent = 'Deleting…';
+    try {
+      await api('DELETE', `/duties/${encoded}`, {});
+      toast('Duty deleted');
+      changed();
+      await open('duties');
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+      confirmDeleteBtn.disabled = false;
+      confirmDeleteBtn.textContent = 'Confirm delete';
+    }
+  });
+
+  const replyInput = el('textarea', {
+    rows: 3,
+    maxlength: 10000,
+    required: true,
+    placeholder: 'Reply to this duty…',
+  });
+  const replyBtn = el('button', { type: 'submit', class: 'primary', text: 'Send reply' });
+  const sendReply = async () => {
+    setError('');
+    const text = replyInput.value.trim();
+    if (!text) {
+      setError('Reply text cannot be empty.');
+      replyInput.focus();
+      return;
+    }
+    replyBtn.disabled = true;
+    replyBtn.textContent = 'Sending…';
+    try {
+      const created = await api('POST', `/duties/${encoded}/messages`, { text });
+      replyInput.value = '';
+      messages = [...messages, created];
+      duty = { ...duty, awaiting_reply: 0, status: 'active' };
+      syncView();
+      toast('Reply sent');
+      changed();
+      await refreshDuty({ silent: true });
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+    } finally {
+      replyBtn.disabled = false;
+      replyBtn.textContent = 'Send reply';
+    }
+  };
+  replyInput.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (!replyBtn.disabled) sendReply();
+    }
+  });
+  const replyForm = el('form', {
+    class: 'form',
+    onsubmit: (e) => {
+      e.preventDefault();
+      sendReply();
+    },
+  },
+  field('Reply', replyInput),
+  el('div', { class: 'actions' }, replyBtn));
+
+  syncView();
+
+  const poll = setInterval(() => {
+    if (!rootWrap.isConnected) {
+      clearInterval(poll);
+      return;
+    }
+    if (!document.hidden) refreshDuty({ silent: true });
+  }, DUTY_POLL_MS);
+
+  rootWrap.append(
+    errorBanner,
+    statusWrap,
+    el('div', { class: 'actions start' }, toggleBtn, runBtn, deleteBtn),
+    confirmBar,
+    el('section', {}, el('h3', { text: 'Goal' }), el('p', { class: 'duty-goal', text: duty.goal })),
+    el('section', {}, el('h3', { text: 'Settings' }), settingsWrap),
+    el('section', {}, el('h3', { text: 'Conversation' }), messagesWrap, replyForm),
+    el('section', {}, el('h3', { text: 'Last runs' }), runsWrap),
+    el('p', {}, el('button', { type: 'button', onclick: () => open('duties'), text: 'All duties' })),
+  );
+
+  return [duty.title, rootWrap];
 }
 
 // ---- Runs ---------------------------------------------------------------------------------
@@ -585,13 +1060,23 @@ async function showMemory(q = '', scope = '') {
 }
 
 const PANELS = {
-  tasks: showTasks, newTask: showNewTask, task: showTask, routines: showRoutines, runs: showRuns,
-  run: showRun, ceo: showCeo, reports: showReports, report: showReport, memory: showMemory,
+  tasks: showTasks, newTask: showNewTask, task: showTask, routines: showRoutines, duties: showDuties,
+  duty: showDuty, runs: showRuns, run: showRun, ceo: showCeo, reports: showReports, report: showReport, memory: showMemory,
 };
 
 function menu() {
   return el('nav', { class: 'menu', 'aria-label': 'Sections' },
-    MENU.map(([name, label]) => el('button', { type: 'button', onclick: () => open(name), text: label })));
+    MENU.map(([name, label]) => {
+      const btn = el('button', {
+        type: 'button',
+        'data-panel': name,
+        hidden: name === 'duties' && !dutiesSupported,
+        onclick: () => open(name),
+        text: label,
+      });
+      if (name === 'duties') dutyMenuButtons.add(btn);
+      return btn;
+    }));
 }
 
 // ---- Start --------------------------------------------------------------------------------
@@ -635,11 +1120,23 @@ async function start() {
       return;
     }
   }
+  try {
+    await api('GET', '/duties');
+    setDutiesSupported(true);
+  } catch (err) {
+    if (err instanceof Unauthorized) {
+      showError(err);
+      return;
+    }
+    if (isDutiesApiMissing(err)) setDutiesSupported(false);
+  }
   let result;
   try {
     const office = await withTimeout(import('./office.js'), OFFICE_TIMEOUT_MS, 'loading the office');
     result = await office.mountOffice(main, {
       api, el, toast, showError, Unauthorized, menu, open, closePanel, withTimeout,
+      isDutiesSupported: () => dutiesSupported,
+      setDutiesSupported,
       loadTimeoutMs: OFFICE_TIMEOUT_MS,
       setHost: (h) => { host = h; },
       onChange: (fn) => {
