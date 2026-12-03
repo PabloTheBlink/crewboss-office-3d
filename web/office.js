@@ -12,8 +12,8 @@
  */
 import {
   BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, MAX_DUTY_MARKERS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, ZONES_START_Z, assignSeats, appearanceOf,
-  ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, dutyLastRunSummary, dutyStatusOf, fitFontSize, fitPill, formatDutyNextCheck, formatElapsed, frameBox, hashOf,
-  briefPulse, initialView, isDutiesApiMissing, isTaskStale, layoutLabels, layoutZones, nudgeClearOf, parseTime, planZones, presentChildren, projectNameOf, projectNamesOf, roomSize, selectCeos, selectPeople, selectSceneDuties,
+  ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, dotPulseState, dutyLastRunSummary, dutyStatusOf, fitFontSize, fitPill, formatDutyNextCheck, formatElapsed, frameBox, hashOf,
+  briefPulse, initialView, isDotsApiMissing, isDutiesApiMissing, isHomeDuty, isTaskStale, layoutLabels, layoutZones, nudgeClearOf, parseTime, planZones, presentChildren, projectNameOf, projectNamesOf, roomSize, selectCeos, selectPeople, selectSceneDuties,
   signalPriority, signalsOf, sortDuties, viewAvoid, wallLayout, wholeBox, windowZs, zoneNameOf,
 } from './logic.js';
 
@@ -195,7 +195,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   renderer.toneMappingExposure = 0.95;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.domElement.setAttribute('aria-label', 'Office: 3D view of agents, tasks, routines and duties');
+  renderer.domElement.setAttribute('aria-label', 'Office: 3D view of agents, tasks, routines, duties and dots');
   renderer.domElement.setAttribute('role', 'img');
   cleanups.push(() => {
     renderer.dispose();
@@ -206,11 +206,12 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const hudStatus = el('div');
   const hudWorking = el('div', { class: 'working' });
   const hudCeos = el('div', { class: 'working ceos', hidden: true });
+  const hudDots = el('div', { class: 'working dots', hidden: true });
   const hudDuties = el('div', { class: 'working duties', hidden: true });
   const views = el('div', { class: 'views' },
     el('button', { type: 'button', text: 'Busy zones', onclick: () => frameCamera('busy') }),
     el('button', { type: 'button', text: 'Whole office', onclick: () => frameCamera('all') }));
-  const hudBody = el('div', { class: 'hud-body' }, hudStatus, hudCeos, hudDuties, el('h2', { text: 'Working now' }), hudWorking, views, ui.menu());
+  const hudBody = el('div', { class: 'hud-body' }, hudStatus, hudCeos, hudDots, hudDuties, el('h2', { text: 'Working now' }), hudWorking, views, ui.menu());
   const hudToggle = el('button', { type: 'button', class: 'hud-toggle', 'aria-controls': 'hud-body' });
   hudBody.id = 'hud-body';
   const setHudCollapsed = (collapsed, save = true) => {
@@ -564,6 +565,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     bulb: keep(new THREE.SphereGeometry(0.07, 8, 6)),
     window: keep(new THREE.PlaneGeometry(2.4, 2.8)),
     beam: keep(new THREE.PlaneGeometry(6.5, 2.4)),
+    dotPedestalBase: keep(new THREE.CylinderGeometry(0.32, 0.38, 0.14, 20)),
+    dotPedestalStem: keep(new THREE.CylinderGeometry(0.08, 0.11, 0.72, 16)),
+    dotPedestalDish: keep(new THREE.CylinderGeometry(0.36, 0.24, 0.08, 20)),
+    dotOrb: keep(new THREE.IcosahedronGeometry(0.28, 2)),
+    dotOrbit: keep(new THREE.TorusGeometry(0.42, 0.024, 8, 28)),
   };
   const floorTex = woodFloorTexture();
   const mat = {
@@ -623,6 +629,18 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     running: keep(new THREE.MeshBasicMaterial({
       color: STATUS_COLORS.running, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
     })),
+  };
+  const dotToneMaterials = {
+    waiting: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.issues, toneMapped: false })),
+    running: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.running, toneMapped: false })),
+    active: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.ok, toneMapped: false })),
+    idle: std('#d8b07c', { roughness: 0.45, metalness: 0.15 }),
+  };
+  const dotOrbitMaterials = {
+    waiting: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.issues, transparent: true, opacity: 0.8, toneMapped: false })),
+    running: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.running, transparent: true, opacity: 0.8, toneMapped: false })),
+    active: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.ok, transparent: true, opacity: 0.55, toneMapped: false })),
+    idle: std('#b89b72', { roughness: 0.5 }),
   };
 
   const colorCache = new Map();
@@ -927,6 +945,73 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     addPlant(suite, SUITE_W - 0.9, 0.95, 99);
     addPlant(suite, 1.0, SUITE_D - 0.9, 100);
     addLamp(suite, 1.0, 1.0);
+  }
+
+  // Dot marker: a single sculpted pedestal + floating orb inside the Direction area.
+  // Pulses while the dot is answering or any of its responsibilities is running or waiting for reply.
+  const dotPlate = addLabel('plate', 22, 35, 70, { enabled: false });
+  dotPlate.setPlate('Dots', 'ready');
+  const dotMarker = {
+    group: new THREE.Group(),
+    orb: null,
+    orbit: null,
+    ring: null,
+    pulse: dotPulseState([]),
+  };
+  {
+    const wood = std('#6e533d', { roughness: 0.72 });
+    const base = mesh(geo.dotPedestalBase, wood);
+    base.position.y = 0.07;
+    const stem = mesh(geo.dotPedestalStem, mat.metal);
+    stem.position.y = 0.5;
+    const dish = mesh(geo.dotPedestalDish, wood);
+    dish.position.y = 0.88;
+    const orb = mesh(geo.dotOrb, dotToneMaterials.idle, { shadow: true, receive: false });
+    orb.position.y = 1.38;
+    const orbit = decor(new THREE.Mesh(geo.dotOrbit, dotOrbitMaterials.idle));
+    orbit.position.y = 1.38;
+    orbit.rotation.x = Math.PI * 0.36;
+    const ring = decor(new THREE.Mesh(geo.signalRing, dutyRingMaterials.running));
+    ring.rotation.x = -Math.PI / 2;
+    ring.scale.setScalar(0.55);
+    ring.position.y = 0.93;
+    ring.visible = false;
+    dotPlate.sprite.position.set(0, 2.28, 0);
+    dotMarker.orb = orb;
+    dotMarker.orbit = orbit;
+    dotMarker.ring = ring;
+    dotMarker.group.add(base, stem, dish, orb, orbit, ring, dotPlate.sprite);
+    dotMarker.group.position.set(2.8, 0, SUITE_D - 1.2);
+    dotMarker.group.userData.pick = { type: 'dots' };
+    dotMarker.group.visible = false;
+    suite.add(dotMarker.group);
+  }
+  function updateDotMarker() {
+    if (!state.dotsSupported) {
+      dotMarker.pulse = dotPulseState([]);
+      dotMarker.group.visible = false;
+      dotPlate.enabled = false;
+      return;
+    }
+    const pulse = dotPulseState(state.dots, { duties: state.duties, homeDuties: state.dotHomeDuties });
+    dotMarker.pulse = pulse;
+    dotMarker.group.visible = pulse.visible;
+    dotPlate.enabled = pulse.visible;
+    if (!pulse.visible) return;
+    dotMarker.group.userData.pick = pulse.targetDotId ? { type: 'dot', id: pulse.targetDotId } : { type: 'dots' };
+    dotMarker.orb.material = dotToneMaterials[pulse.tone] ?? dotToneMaterials.idle;
+    dotMarker.orbit.material = dotOrbitMaterials[pulse.tone] ?? dotOrbitMaterials.idle;
+    dotMarker.ring.visible = pulse.pulsing;
+    if (pulse.pulsing) {
+      dotMarker.ring.material = pulse.tone === 'waiting' ? dutyRingMaterials.waiting : dutyRingMaterials.running;
+    }
+    if (!pulse.pulsing || reducedMotion) {
+      dotMarker.orb.position.y = 1.36;
+      dotMarker.orb.scale.setScalar(1);
+      dotMarker.orbit.position.y = 1.36;
+      dotMarker.ring.scale.setScalar(0.55);
+    }
+    dotPlate.setPlate(pulse.label, pulse.subtitle);
   }
 
   function buildWindow(side, z) {
@@ -2066,8 +2151,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   // ---- Applying data -----------------------------------------------------------------------
   const state = {
-    tasks: [], runs: [], routines: [], duties: [], projects: [], presence: [], events: [],
-    tasksError: null, dutiesError: null, dutiesSupported: ui.isDutiesSupported ? ui.isDutiesSupported() : true,
+    tasks: [], runs: [], routines: [], duties: [], dots: [], dotHomeDuties: new Map(), projects: [], presence: [], events: [],
+    tasksError: null, dutiesError: null, dotsError: null,
+    dutiesSupported: ui.isDutiesSupported ? ui.isDutiesSupported() : true,
+    dotsSupported: ui.isDotsSupported ? ui.isDotsSupported() : true,
     updated: null, error: null, hiddenZones: 0,
   };
   const MAX_EVENTS = 400; // the latest run events kept for signalsOf
@@ -2167,6 +2254,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     updatePostits(tasks, projectNames);
     updateCalendar(routines);
     updateDutyMarkers();
+    updateDotMarker();
     applyCeos();
     updateHud();
   }
@@ -2250,9 +2338,27 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       state.hiddenZones ? el('div', { text: `${state.hiddenZones} more project(s) not shown` }) : null,
       state.tasksError ? el('div', { text: `Tasks: ${state.tasksError}` }) : null,
       state.dutiesError ? el('div', { text: `Duties: ${state.dutiesError}` }) : null,
+      state.dotsError ? el('div', { text: `Dots: ${state.dotsError}` }) : null,
       el('div', { text: state.error ? `Update failed: ${state.error}` : `Updated ${state.updated ? state.updated.toLocaleTimeString() : '…'}` }),
       el('div', { class: 'legend' }, legend),
       el('div', { class: 'hint', text: 'Drag to orbit · scroll to zoom · hover or click any item.' }),
+    ]));
+    const pulse = dotMarker.pulse;
+    hudDots.hidden = !(state.dotsSupported && pulse.visible && pulse.pulsing);
+    hudDots.replaceChildren(...presentChildren(hudDots.hidden ? [] : [
+      (() => {
+        const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
+        dot.style.background = pulse.tone === 'waiting' ? STATUS_COLORS.issues : STATUS_COLORS.running;
+        const mark = pulse.tone === 'waiting'
+          ? el('span', { class: 'signal', text: '?', title: pulse.subtitle })
+          : el('span', { class: 'time', text: pulse.subtitle });
+        if (pulse.tone === 'waiting') mark.style.color = STATUS_COLORS.issues;
+        return el('button', {
+          type: 'button',
+          class: 'who',
+          onclick: () => (pulse.targetDotId ? ui.open('dot', pulse.targetDotId) : ui.open('dots')),
+        }, dot, el('span', { text: truncate(pulse.label, 26) }), mark);
+      })(),
     ]));
     hudDuties.hidden = !attentionDuties.length;
     hudDuties.replaceChildren(...presentChildren(attentionDuties.map((item) => {
@@ -2348,7 +2454,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     again = false;
     try {
       const since = state.events.length ? state.events[state.events.length - 1].id : 0;
-      const [tasks, runs, routines, projects, presence, events, duties] = await Promise.all([
+      const [tasks, runs, routines, projects, presence, events, duties, dotData] = await Promise.all([
         api('GET', `/tasks?done_since=${localDateParam()}`).then((list) => {
           state.tasksError = null;
           return list;
@@ -2371,7 +2477,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         state.dutiesSupported
           ? api('GET', '/duties').then(async (list) => {
             state.dutiesError = null;
-            const arr = Array.isArray(list) ? list : [];
+            const arr = (Array.isArray(list) ? list : []).filter((d) => d && !isHomeDuty(d));
             const active = sortDuties(arr).filter((d) => d?.status === 'active').slice(0, MAX_DUTY_MARKERS);
             if (!active.length) return arr;
             const details = new Map();
@@ -2398,10 +2504,43 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
             return state.duties;
           })
           : Promise.resolve([]),
+        state.dotsSupported
+          ? api('GET', '/dots').then(async (list) => {
+            state.dotsError = null;
+            const arr = Array.isArray(list) ? list : [];
+            ui.setDotsState?.(true, arr);
+            const homeDuties = new Map();
+            const targets = arr.slice(0, 5);
+            const views = new Map();
+            await Promise.all(targets.map(async (d) => {
+              const [view, home] = await Promise.all([
+                api('GET', `/dots/${encodeURIComponent(d.id)}`).catch(() => null),
+                d.home_duty_id ? api('GET', `/duties/${encodeURIComponent(d.home_duty_id)}`).catch(() => null) : Promise.resolve(null),
+              ]);
+              if (view) views.set(d.id, view);
+              if (home) homeDuties.set(d.id, home);
+            }));
+            const enriched = arr.map((d) => views.get(d.id) ?? d);
+            return { dots: enriched, homeDuties };
+          }).catch((err) => {
+            if (err instanceof Unauthorized) throw err;
+            if (isDotsApiMissing(err)) {
+              state.dotsSupported = false;
+              state.dotsError = null;
+              ui.setDotsState?.(false, []);
+              return { dots: [], homeDuties: new Map() };
+            }
+            state.dotsError = err.message;
+            return { dots: state.dots, homeDuties: state.dotHomeDuties };
+          })
+          : Promise.resolve({ dots: [], homeDuties: new Map() }),
       ]);
       if (stopped) return;
       const allEvents = [...state.events, ...(Array.isArray(events) ? events : [])].slice(-MAX_EVENTS);
-      Object.assign(state, { tasks, runs, routines, duties, projects, presence, events: allEvents, updated: new Date(), error: null });
+      Object.assign(state, {
+        tasks, runs, routines, duties, dots: dotData.dots, dotHomeDuties: dotData.homeDuties,
+        projects, presence, events: allEvents, updated: new Date(), error: null,
+      });
       applyData();
     } catch (err) {
       if (err instanceof Unauthorized) {
@@ -2498,6 +2637,30 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     tip.style.top = `${Math.max(8, y)}px`;
   }
 
+  function showDotTip(event) {
+    const pulse = dotMarker.pulse;
+    if (!pulse.visible) {
+      tip.hidden = true;
+      return;
+    }
+    const parts = [];
+    if (pulse.answering) parts.push('answering now');
+    if (pulse.waitingCount) parts.push(`${pulse.waitingCount} needs you`);
+    if (pulse.runningCount) parts.push(`${pulse.runningCount} in progress`);
+    if (!parts.length) parts.push(pulse.activeCount ? `${pulse.activeCount} active` : 'ready');
+    tip.replaceChildren(...presentChildren([
+      el('div', { class: 'tip-title', text: pulse.label }),
+      el('div', { text: parts.join(' · ') }),
+      el('div', { class: 'tip-muted', text: 'Click to open.' }),
+    ]));
+    tip.hidden = false;
+    const rect = root.getBoundingClientRect();
+    const x = Math.min(event.clientX - rect.left + 16, rect.width - tip.offsetWidth - 8);
+    const y = Math.min(event.clientY - rect.top + 16, rect.height - tip.offsetHeight - 8);
+    tip.style.left = `${Math.max(8, x)}px`;
+    tip.style.top = `${Math.max(8, y)}px`;
+  }
+
   const onPointerDown = (event) => {
     downAt = [event.clientX, event.clientY];
     userMoved = true;
@@ -2527,9 +2690,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       const person = pick?.type === 'run' ? people.get(pick.id) : null;
       const ceo = pick?.type === 'ceo' ? ceos.get(pick.id) : null;
       const dutyMarker = pick?.type === 'duty' ? dutyMarkers.get(pick.id) : null;
+      const isDotPick = pick?.type === 'dot' || pick?.type === 'dots';
       if (person) showTip(person, event);
       else if (ceo) showCeoTip(ceo, event);
       else if (dutyMarker) showDutyTip(dutyMarker, event);
+      else if (isDotPick) showDotTip(event);
       else tip.hidden = true;
       setHoveredPerson(person ? person.id : null);
       const marked = ceo ? ceo.c.session : null;
@@ -2683,6 +2848,18 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         marker.beacon.rotation.y = t * 1.5;
         marker.ring.scale.setScalar(0.26 * (1 + Math.sin(t * 4.2 + ph) * 0.16));
       }
+      if (dotMarker.group.visible) {
+        if (dotMarker.pulse.pulsing) {
+          const y = 1.38 + Math.sin(t * 3.4) * 0.08;
+          dotMarker.orb.position.y = y;
+          dotMarker.orb.scale.setScalar(1 + Math.sin(t * 4.4) * 0.08);
+          dotMarker.orbit.position.y = y;
+          dotMarker.orbit.rotation.z = t * 1.4;
+          dotMarker.ring.scale.setScalar(0.55 * (1 + Math.sin(t * 4.2) * 0.18));
+        } else {
+          dotMarker.orbit.rotation.z = t * 0.3;
+        }
+      }
       for (const texture of codeTextures) texture.offset.y -= dt * 0.06;
       rackLights.forEach((light, i) => { light.visible = Math.sin(t * (2 + i * 0.7) + i) > -0.6; });
     }
@@ -2738,6 +2915,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   drawBoardHeader({});
   updateCalendar([]);
   updateDutyMarkers();
+  updateDotMarker();
   updateHud();
   if (!document.hidden) startLoop();
   poll();

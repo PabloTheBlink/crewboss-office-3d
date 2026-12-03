@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   ACCESSORIES, BOARD_ASPECT, BOARD_TOP, ROOM_MIN_D, ROOM_MIN_W, ZONES_START_Z, appearanceOf, assignSeats, classifyRun,
   fitFontSize, fitPill, formatAgo, formatElapsed, frameBox, initialView, layoutLabels, layoutZones, nudgeClearOf, numberRuns,
@@ -9,6 +10,8 @@ import {
   isTaskStale, projectNameOf, projectNamesOf,
   MAX_DUTY_MARKERS, dutyLastRunSummary, dutyMessageMeta, dutyStatusOf, formatDutyNextCheck,
   formatRelativeNext, isDutiesApiMissing, isDutyRunning, orderDutyMessages, selectSceneDuties, sortDuties,
+  dotHudLabel, dotMessageMeta, dotPulseState, groupDutiesByDot, isDotsApiMissing, isDotThinking,
+  isHomeDuty, splitDotResponsibilities,
 } from '../web/logic.js';
 
 const NOW = Date.parse('2026-11-23T12:00:00.000Z');
@@ -885,4 +888,194 @@ test('selectSceneDuties keeps active duties with waiting first, pulses waiting o
   const capped = selectSceneDuties(many);
   assert.equal(capped.items.length, MAX_DUTY_MARKERS);
   assert.equal(capped.hidden, 3);
+});
+
+// ---- Dots ---------------------------------------------------------------------------------
+
+function dotObj(id, name, extra = {}) {
+  return {
+    id,
+    name,
+    mode: 'write',
+    brief_at: '09:00',
+    rules: '',
+    home_duty_id: `home-${id}`,
+    ...extra,
+  };
+}
+
+test('isDotsApiMissing detects 404/501 from older crewboss and ignores other errors', () => {
+  assert.equal(isDotsApiMissing({ status: 404, message: 'not found' }), true);
+  assert.equal(isDotsApiMissing({ status: 501, message: 'not implemented' }), true);
+  assert.equal(isDotsApiMissing(404), true);
+  assert.equal(isDotsApiMissing(501), true);
+  assert.equal(isDotsApiMissing(new Error('request failed (404)')), true);
+  assert.equal(isDotsApiMissing(new Error('not implemented')), true);
+  assert.equal(isDotsApiMissing({ status: 500, message: 'internal error' }), false);
+  assert.equal(isDotsApiMissing({ status: 401, message: 'unauthorized' }), false);
+  assert.equal(isDotsApiMissing({ status: 409, message: 'dot already exists' }), false);
+  assert.equal(isDotsApiMissing(new Error('Failed to fetch')), false);
+  assert.equal(isDotsApiMissing(null), false);
+});
+
+test('dotHudLabel returns the dot name when there is one dot and "Dots" when none or several', () => {
+  assert.equal(dotHudLabel([dotObj('d1', 'Nova')]), 'Nova');
+  assert.equal(dotHudLabel([dotObj('d1', '  Nova  ')]), 'Nova');
+  assert.equal(dotHudLabel([dotObj('d1', 'Nova'), dotObj('d2', 'Atlas')]), 'Dots');
+  assert.equal(dotHudLabel([]), 'Dots');
+  assert.equal(dotHudLabel(null), 'Dots');
+  assert.equal(dotHudLabel([dotObj('d1', '   ')]), 'Dots');
+});
+
+test('groupDutiesByDot groups duties by owning dot, puts unowned under "No dot", and hides home duties', () => {
+  const dots = [dotObj('dot1', 'Nova'), dotObj('dot2', 'Atlas'), dotObj('dot3', 'Empty')];
+  const list = [
+    duty('u1', { dot_id: null, next_check_at: new Date(NOW + 90 * MIN).toISOString() }),
+    duty('home1', { dot_id: 'dot1', role: 'home' }),
+    duty('n2', { dot_id: 'dot1', next_check_at: new Date(NOW + 120 * MIN).toISOString() }),
+    duty('n1', { dot_id: 'dot1', awaiting_reply: 1, next_check_at: null }),
+    duty('a1', { dot_id: 'dot2', role: 'responsibility' }),
+    duty('orphan-dot', { dot_id: 'dot9' }),
+    duty('u2', { awaiting_reply: 1, next_check_at: null }),
+  ];
+  const copy = list.slice();
+  const groups = groupDutiesByDot(list, dots);
+  assert.deepEqual(list, copy, 'does not mutate input');
+  assert.deepEqual(groups.map((g) => ({ dotId: g.dotId, name: g.name, ids: g.duties.map((d) => d.id) })), [
+    { dotId: 'dot1', name: 'Nova', ids: ['n1', 'n2'] },
+    { dotId: 'dot2', name: 'Atlas', ids: ['a1'] },
+    { dotId: 'dot9', name: 'Dot dot9', ids: ['orphan-dot'] },
+    { dotId: null, name: 'No dot', ids: ['u2', 'u1'] },
+  ]);
+  assert.equal(isHomeDuty({ role: 'home' }), true);
+  assert.equal(isHomeDuty({ role: 'responsibility' }), false);
+  // selectSceneDuties also excludes home duties if ever returned.
+  const scene = selectSceneDuties([duty('home1', { role: 'home', awaiting_reply: 1 }), duty('r1')]);
+  assert.deepEqual(scene.items.map((x) => x.id), ['r1']);
+});
+
+test('splitDotResponsibilities partitions keeping-an-eye, in-progress (with dot own turn), needs-you and inactive', () => {
+  const resps = [
+    duty('eye-late', { next_check_at: new Date(NOW + 180 * MIN).toISOString() }),
+    duty('eye-soon', { next_check_at: new Date(NOW + 20 * MIN).toISOString() }),
+    duty('run-1', { last_run: { status: 'running', summary: '' } }),
+    duty('wait-1', { awaiting_reply: 1, next_check_at: null }),
+    duty('paused-1', { status: 'paused' }),
+    duty('done-1', { status: 'done' }),
+    duty('home-1', { role: 'home', running: true }),
+  ];
+  const plain = splitDotResponsibilities(resps, { dotName: 'Nova' });
+  assert.deepEqual(plain.keepingAnEye.map((d) => d.id), ['eye-soon', 'eye-late']);
+  assert.deepEqual(plain.inProgress.map((d) => d.id), ['run-1']);
+  assert.deepEqual(plain.needsYou.map((d) => d.id), ['wait-1']);
+  assert.deepEqual(plain.inactive.map((d) => d.id), ['paused-1', 'done-1']);
+
+  const withHomeTurn = splitDotResponsibilities(resps, {
+    dotName: 'Nova',
+    homeDuty: { id: 'home-d1', role: 'home', runs: [{ status: 'running' }] },
+  });
+  assert.equal(withHomeTurn.inProgress.length, 2);
+  assert.equal(withHomeTurn.inProgress[0].isDotTurn, true);
+  assert.equal(withHomeTurn.inProgress[0].title, 'Nova (answering)');
+  assert.equal(withHomeTurn.inProgress[1].id, 'run-1');
+
+  const withHomeFlag = splitDotResponsibilities([], { dotName: 'Nova', homeRunning: true });
+  assert.equal(withHomeFlag.inProgress.length, 1);
+  assert.equal(withHomeFlag.inProgress[0].isDotTurn, true);
+});
+
+test('dotPulseState pulses while answering or any responsibility is running or waiting, and stays calm otherwise', () => {
+  // No dots -> hidden, not pulsing.
+  const empty = dotPulseState([]);
+  assert.equal(empty.visible, false);
+  assert.equal(empty.pulsing, false);
+
+  // One calm dot with active responsibility -> visible, not pulsing, labelled with dot name.
+  const calm = dotPulseState([dotObj('d1', 'Nova', { responsibilities: [duty('r1')] })]);
+  assert.equal(calm.visible, true);
+  assert.equal(calm.pulsing, false);
+  assert.equal(calm.tone, 'active');
+  assert.equal(calm.label, 'Nova');
+  assert.equal(calm.targetDotId, 'd1');
+
+  // Dot answering its own turn -> pulses with running tone.
+  const answering = dotPulseState([dotObj('d1', 'Nova', { responsibilities: [] })], {
+    homeDuties: new Map([['d1', { id: 'home-d1', runs: [{ status: 'running' }] }]]),
+  });
+  assert.equal(answering.pulsing, true);
+  assert.equal(answering.answering, true);
+  assert.equal(answering.tone, 'running');
+
+  // Responsibility running -> pulses with running tone.
+  const runningResp = dotPulseState([dotObj('d1', 'Nova', {
+    responsibilities: [duty('r1', { last_run: { status: 'running' } })],
+  })]);
+  assert.equal(runningResp.pulsing, true);
+  assert.equal(runningResp.runningCount, 1);
+  assert.equal(runningResp.tone, 'running');
+
+  // Responsibility waiting for reply -> pulses with waiting tone (takes priority over running).
+  const waitingResp = dotPulseState([
+    dotObj('d1', 'Nova', { responsibilities: [duty('r1', { last_run: { status: 'running' } })] }),
+    dotObj('d2', 'Atlas', { responsibilities: [duty('r2', { awaiting_reply: 1 })] }),
+  ]);
+  assert.equal(waitingResp.pulsing, true);
+  assert.equal(waitingResp.waitingCount, 1);
+  assert.equal(waitingResp.runningCount, 1);
+  assert.equal(waitingResp.tone, 'waiting');
+  assert.equal(waitingResp.label, 'Dots');
+  assert.equal(waitingResp.targetDotId, null);
+
+  // Paused duty with awaiting_reply does not pulse.
+  const pausedWaiting = dotPulseState([dotObj('d1', 'Nova', {
+    responsibilities: [duty('r1', { status: 'paused', awaiting_reply: 1 })],
+  })]);
+  assert.equal(pausedWaiting.pulsing, false);
+  assert.equal(pausedWaiting.tone, 'idle');
+});
+
+test('isDotThinking stays pending until a newer outgoing message arrives', () => {
+  const olderOut = { id: 9, at: iso(5 * MIN), direction: 'out', kind: 'message', text: 'Earlier reply' };
+  const userSent = { id: 10, at: iso(1 * MIN), direction: 'in', kind: 'message', text: 'Hello Nova' };
+  const newerIn = { id: 11, at: iso(30_000), direction: 'in', kind: 'message', text: 'Second question' };
+  const dotReply = { id: 12, at: iso(10_000), direction: 'out', kind: 'message', text: 'On it!' };
+  const dotError = { id: 13, at: iso(5_000), direction: 'out', kind: 'error', text: 'Failed' };
+  const pending = { afterId: 10, sentAt: userSent.at };
+
+  assert.equal(isDotThinking([olderOut, userSent], null), false);
+  assert.equal(isDotThinking([olderOut, userSent], pending), true, 'older outgoing message does not resolve thinking');
+  assert.equal(isDotThinking([olderOut, userSent, newerIn], pending), true, 'another incoming message does not resolve thinking');
+  assert.equal(isDotThinking([olderOut, userSent, dotReply], pending), false, 'newer outgoing reply resolves thinking');
+  assert.equal(isDotThinking([olderOut, userSent, dotError], pending), false, 'newer outgoing error resolves thinking');
+  // Fallback to timestamp comparison when ids are absent.
+  assert.equal(isDotThinking([{ at: iso(2 * MIN), direction: 'out', text: 'old' }], { sentAt: iso(1 * MIN) }), true);
+  assert.equal(isDotThinking([{ at: iso(10_000), direction: 'out', text: 'new' }], { sentAt: iso(1 * MIN) }), false);
+});
+
+test('dotMessageMeta maps user vs dot roles with dot name and question/error markers', () => {
+  assert.deepEqual(dotMessageMeta({ direction: 'in', kind: 'message' }, 'Nova'), {
+    role: 'user', senderLabel: 'You', kind: 'message', kindLabel: null, kindMarker: '', badgeClass: '', itemClass: 'duty-msg user',
+  });
+  assert.deepEqual(dotMessageMeta({ direction: 'out', kind: 'message' }, 'Nova'), {
+    role: 'dot', senderLabel: 'Nova', kind: 'message', kindLabel: null, kindMarker: '', badgeClass: '', itemClass: 'duty-msg from-dot',
+  });
+  assert.deepEqual(dotMessageMeta({ direction: 'out', kind: 'question' }, 'Nova'), {
+    role: 'dot', senderLabel: 'Nova', kind: 'question', kindLabel: 'Question', kindMarker: '?', badgeClass: 'badge question', itemClass: 'duty-msg from-dot kind-question',
+  });
+  assert.deepEqual(dotMessageMeta({ direction: 'out', kind: 'error' }, ''), {
+    role: 'dot', senderLabel: 'Dot', kind: 'error', kindLabel: 'Error', kindMarker: '!', badgeClass: 'badge error', itemClass: 'duty-msg from-dot kind-error',
+  });
+});
+
+test('dot outgoing message class does not collide with the 8px office HUD status .dot rule', () => {
+  for (const kind of ['message', 'question', 'error']) {
+    const classes = dotMessageMeta({ direction: 'out', kind }, 'Nova').itemClass.split(/\s+/);
+    assert.ok(classes.includes('duty-msg'), `kind=${kind} keeps .duty-msg bubble base`);
+    assert.ok(classes.includes('from-dot'), `kind=${kind} uses dedicated .from-dot modifier`);
+    assert.ok(!classes.includes('dot'), `kind=${kind} must not use bare .dot class`);
+  }
+  const css = readFileSync(new URL('../web/app.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /\.office\s+\.dot\b/, 'HUD status dot rule must be scoped to .office .hud .dot');
+  assert.match(css, /\.office\s+\.hud\s+\.dot\s*\{/, 'HUD status dot rule stays active inside .office .hud');
+  assert.match(css, /\.duty-msg\.from-dot\b/, 'dot outgoing bubble style matches .duty-msg.from-dot');
 });

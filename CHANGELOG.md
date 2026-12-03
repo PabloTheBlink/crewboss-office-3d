@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Add Dot activity view panel (first HUD button, labelled with the dot's name when there is one dot or `Dots` when several) with profile header (name, mode, daily brief time, rules), oldest-to-newest conversation with user/dot styling and question/error markers, reply box posting to `/api/dots/:id/messages` with a `thinking…` indicator until a newer outgoing reply arrives, and responsibilities split into **Needs you**, **In progress** (including the dot's own turn), and **Keeping an eye on** with Pause/Resume and Run now actions.
+- Group the Duties panel by owning dot (dot name as section header, unowned duties under `No dot`) and hide hidden home duties if returned by the API.
+- Add a single distinct Dot marker in the 3D office Direction area that pulses while the dot is answering or any of its responsibilities is running or waiting for reply, opening the dot panel on click.
+- Hide all dot UI quietly when connected to an older `crewboss` server without `/api/dots`.
+
 ## 0.2.0
 
 - Add Duties panel with status badges (`active`, `waiting for reply`, `paused`, `done`), waiting-for-reply priority sorting and highlight, relative next-check times, last run summaries, and duty creation.

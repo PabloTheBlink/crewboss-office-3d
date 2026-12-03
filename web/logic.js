@@ -790,12 +790,26 @@ export const MAX_DUTY_MARKERS = 8;
 
 const DUTY_STATUS_RANK = { waiting: 0, active: 1, paused: 2, done: 3 };
 
-/** Whether an error from GET /api/duties means the server is an older crewboss without duties (404 / 501). */
-export function isDutiesApiMissing(err) {
+function isApiEndpointMissing(err) {
   if (typeof err === 'number') return err === 404 || err === 501;
   if (!err || typeof err !== 'object') return false;
   if (Number.isFinite(err.status)) return err.status === 404 || err.status === 501;
   return typeof err.message === 'string' && /\((404|501)\)|\bnot found\b|\bnot implemented\b/i.test(err.message);
+}
+
+/** Whether an error from GET /api/duties means the server is an older crewboss without duties (404 / 501). */
+export function isDutiesApiMissing(err) {
+  return isApiEndpointMissing(err);
+}
+
+/** Whether an error from GET /api/dots means the server is an older crewboss without dots (404 / 501). */
+export function isDotsApiMissing(err) {
+  return isApiEndpointMissing(err);
+}
+
+/** Whether a duty is a dot's hidden home conversation duty. */
+export function isHomeDuty(duty) {
+  return Boolean(duty && typeof duty === 'object' && duty.role === 'home');
 }
 
 /** Whether a duty currently has a run in progress. */
@@ -937,6 +951,7 @@ export function dutyMessageMeta(message) {
  */
 export function selectSceneDuties(duties, { max = MAX_DUTY_MARKERS } = {}) {
   const active = sortDuties(duties).filter((d) => {
+    if (isHomeDuty(d)) return false;
     const k = dutyStatusOf(d).key;
     return k === 'waiting' || k === 'active';
   });
@@ -956,4 +971,242 @@ export function selectSceneDuties(duties, { max = MAX_DUTY_MARKERS } = {}) {
     };
   });
   return { items, hidden: Math.max(0, active.length - items.length) };
+}
+
+// ---- Dots: personal assistants (GET /api/dots) ------------------------------------------------
+
+/** HUD button label for dots: the dot's name when there is one dot, "Dots" when several (or none). */
+export function dotHudLabel(dots) {
+  const valid = Array.isArray(dots) ? dots.filter((d) => d && typeof d === 'object') : [];
+  if (valid.length === 1) {
+    const name = typeof valid[0].name === 'string' ? valid[0].name.trim() : '';
+    if (name) return name;
+  }
+  return 'Dots';
+}
+
+/**
+ * Group duties by owning dot: [{dotId, name, duties}].
+ * Excludes hidden home duties (`role === 'home'`). Known dots keep their list order, unknown
+ * dot IDs follow alphabetically, and unowned duties sit last under "No dot". Within each group,
+ * duties are sorted with `sortDuties`. Empty groups are omitted.
+ */
+export function groupDutiesByDot(duties, dots = []) {
+  const visible = (Array.isArray(duties) ? duties : []).filter((d) => d && typeof d === 'object' && !isHomeDuty(d));
+  const dotOrder = new Map();
+  const dotNames = new Map();
+  if (Array.isArray(dots)) {
+    dots.forEach((dot, idx) => {
+      if (!dot || typeof dot !== 'object' || dot.id === undefined || dot.id === null) return;
+      const id = String(dot.id);
+      if (!dotOrder.has(id)) {
+        dotOrder.set(id, idx);
+        dotNames.set(id, String(dot.name || '').trim() || `Dot ${id}`);
+      }
+    });
+  }
+  const buckets = new Map();
+  const unowned = [];
+  for (const d of visible) {
+    const rawId = d.dot_id !== undefined && d.dot_id !== null ? String(d.dot_id).trim() : '';
+    if (!rawId) {
+      unowned.push(d);
+    } else {
+      if (!buckets.has(rawId)) buckets.set(rawId, []);
+      buckets.get(rawId).push(d);
+    }
+  }
+  const groups = [];
+  const knownIds = [...buckets.keys()].filter((id) => dotOrder.has(id)).sort((a, b) => dotOrder.get(a) - dotOrder.get(b));
+  const unknownIds = [...buckets.keys()].filter((id) => !dotOrder.has(id)).sort((a, b) => {
+    const na = String(buckets.get(a)[0]?.dot_name || `Dot ${a}`);
+    const nb = String(buckets.get(b)[0]?.dot_name || `Dot ${b}`);
+    return na.localeCompare(nb) || a.localeCompare(b);
+  });
+  for (const id of [...knownIds, ...unknownIds]) {
+    const list = buckets.get(id);
+    const name = dotNames.get(id) ?? (String(list[0]?.dot_name || '').trim() || `Dot ${id}`);
+    groups.push({ dotId: id, name, duties: sortDuties(list) });
+  }
+  if (unowned.length) {
+    groups.push({ dotId: null, name: 'No dot', duties: sortDuties(unowned) });
+  }
+  return groups;
+}
+
+/**
+ * Split a dot's responsibilities into its activity-view sections:
+ * - `needsYou`: active responsibilities waiting for reply
+ * - `inProgress`: responsibilities currently running, plus the dot's own turn when running
+ * - `keepingAnEye`: active responsibilities neither running nor waiting for reply
+ * - `inactive`: paused or done responsibilities
+ * Hidden home duties (`role === 'home'`) are ignored in `responsibilities`.
+ */
+export function splitDotResponsibilities(responsibilities, { homeDuty = null, homeRunning = false, dotName = 'Dot' } = {}) {
+  const list = (Array.isArray(responsibilities) ? responsibilities : []).filter((d) => d && typeof d === 'object' && !isHomeDuty(d));
+  const needsYou = [];
+  const runningDuties = [];
+  const keepingAnEye = [];
+  const inactive = [];
+
+  for (const d of list) {
+    const status = dutyStatusOf(d);
+    if (status.key === 'paused' || status.key === 'done') {
+      inactive.push(d);
+    } else if (isDutyRunning(d)) {
+      runningDuties.push(d);
+    } else if (status.waiting) {
+      needsYou.push(d);
+    } else {
+      keepingAnEye.push(d);
+    }
+  }
+
+  const ownTurnRunning = Boolean(homeRunning) || isDutyRunning(homeDuty);
+  const inProgress = [];
+  if (ownTurnRunning) {
+    const label = String(dotName || '').trim() || 'Dot';
+    inProgress.push({
+      isDotTurn: true,
+      id: homeDuty?.id ?? 'dot-turn',
+      title: `${label} (answering)`,
+      status: 'active',
+      running: true,
+    });
+  }
+  inProgress.push(...sortDuties(runningDuties));
+
+  return {
+    keepingAnEye: sortDuties(keepingAnEye),
+    inProgress,
+    needsYou: sortDuties(needsYou),
+    inactive: sortDuties(inactive),
+  };
+}
+
+/**
+ * Presentation metadata for a dot conversation message: role ('user'|'dot'), sender label,
+ * kind marker for question/error, badge class and item CSS class.
+ */
+export function dotMessageMeta(message, dotName = 'Dot') {
+  const role = message?.direction === 'in' ? 'user' : 'dot';
+  const senderLabel = role === 'user' ? 'You' : (String(dotName || '').trim() || 'Dot');
+  const rawKind = message?.kind;
+  const kind = rawKind === 'question' || rawKind === 'error' ? rawKind : 'message';
+  const kindLabel = kind === 'question' ? 'Question' : kind === 'error' ? 'Error' : null;
+  const kindMarker = kind === 'question' ? '?' : kind === 'error' ? '!' : '';
+  const badgeClass = kind === 'question' ? 'badge question' : kind === 'error' ? 'badge error' : '';
+  const roleClass = role === 'dot' ? 'from-dot' : role;
+  const itemClass = `duty-msg ${roleClass}${kind !== 'message' ? ` kind-${kind}` : ''}`;
+  return { role, senderLabel, kind, kindLabel, kindMarker, badgeClass, itemClass };
+}
+
+/**
+ * Whether a dot is still "thinking…" after a user message was sent.
+ * Stays true until an outgoing (`direction === 'out'`) message arrives that is newer than
+ * `pending` (by numeric `id > pending.afterId`, or by timestamp `at > pending.sentAt`).
+ */
+export function isDotThinking(messages, pending) {
+  if (!pending || typeof pending !== 'object') return false;
+  const hasAfterId = pending.afterId !== null && pending.afterId !== undefined && Number.isFinite(Number(pending.afterId));
+  const afterId = hasAfterId ? Number(pending.afterId) : null;
+  const sentAtMs = typeof pending.sentAt === 'number' ? pending.sentAt : parseTime(pending.sentAt);
+  const hasSentAt = Number.isFinite(sentAtMs);
+  if (!hasAfterId && !hasSentAt) return false;
+
+  const list = Array.isArray(messages) ? messages : [];
+  for (const m of list) {
+    if (!m || typeof m !== 'object' || m.direction !== 'out') continue;
+    if (hasAfterId && m.id !== null && m.id !== undefined && Number.isFinite(Number(m.id))) {
+      if (Number(m.id) > afterId) return false;
+      continue;
+    }
+    if (hasSentAt) {
+      const t = parseTime(m.at);
+      if (Number.isFinite(t) && t > sentAtMs) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Scene marker state for dots: a single marker in the office that pulses while any dot is
+ * answering or any of its responsibilities is running or waiting for reply.
+ */
+export function dotPulseState(dots, { duties = [], homeDuties = new Map() } = {}) {
+  const validDots = Array.isArray(dots) ? dots.filter((d) => d && typeof d === 'object') : [];
+  if (!validDots.length) {
+    return {
+      visible: false,
+      pulsing: false,
+      tone: 'idle',
+      answering: false,
+      runningCount: 0,
+      waitingCount: 0,
+      activeCount: 0,
+      label: 'Dots',
+      subtitle: '',
+      targetDotId: null,
+    };
+  }
+
+  const allDuties = Array.isArray(duties) ? duties.filter((d) => d && typeof d === 'object') : [];
+  let answering = false;
+  let runningCount = 0;
+  let waitingCount = 0;
+  let activeCount = 0;
+
+  for (const dot of validDots) {
+    const homeFromMap = homeDuties instanceof Map
+      ? (homeDuties.get(dot.id) ?? (dot.home_duty_id ? homeDuties.get(dot.home_duty_id) : null))
+      : null;
+    const homeFromDuties = dot.home_duty_id ? allDuties.find((d) => d.id === dot.home_duty_id) : null;
+    if (dot.home_running === true || isDutyRunning(dot.home_duty) || isDutyRunning(homeFromMap) || isDutyRunning(homeFromDuties)) {
+      answering = true;
+    }
+
+    const resps = Array.isArray(dot.responsibilities)
+      ? dot.responsibilities.filter((r) => r && typeof r === 'object' && !isHomeDuty(r))
+      : allDuties.filter((d) => d.dot_id === dot.id && !isHomeDuty(d));
+
+    for (const r of resps) {
+      const status = dutyStatusOf(r);
+      if (status.key === 'paused' || status.key === 'done') continue;
+      activeCount += 1;
+      if (isDutyRunning(r)) runningCount += 1;
+      if (status.waiting) waitingCount += 1;
+    }
+  }
+
+  const pulsing = answering || runningCount > 0 || waitingCount > 0;
+  const tone = waitingCount > 0
+    ? 'waiting'
+    : (answering || runningCount > 0)
+      ? 'running'
+      : activeCount > 0
+        ? 'active'
+        : 'idle';
+
+  const subtitle = waitingCount > 0
+    ? `${waitingCount} needs you`
+    : answering
+      ? 'answering…'
+      : runningCount > 0
+        ? `${runningCount} in progress`
+        : activeCount > 0
+          ? `${activeCount} active`
+          : 'ready';
+
+  return {
+    visible: true,
+    pulsing,
+    tone,
+    answering,
+    runningCount,
+    waitingCount,
+    activeCount,
+    label: dotHudLabel(validDots),
+    subtitle,
+    targetDotId: validDots.length === 1 ? validDots[0].id : null,
+  };
 }

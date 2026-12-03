@@ -5,8 +5,10 @@
  * panels are shown as a plain page, so crewboss is never unusable.
  */
 import {
-  dutyLastRunSummary, dutyMessageMeta, dutyStatusOf, formatDutyNextCheck, isDutiesApiMissing,
-  isDutyRunning, orderDutyMessages, parseTime, presentChildren, projectNameOf, projectNamesOf, sortDuties,
+  dotHudLabel, dotMessageMeta, dutyLastRunSummary, dutyMessageMeta, dutyStatusOf, formatDutyNextCheck,
+  groupDutiesByDot, isDotsApiMissing, isDotThinking, isDutiesApiMissing, isDutyRunning, isHomeDuty,
+  orderDutyMessages, parseTime, presentChildren, projectNameOf, projectNamesOf, sortDuties,
+  splitDotResponsibilities,
 } from './logic.js';
 
 const main = document.getElementById('main');
@@ -16,12 +18,15 @@ const STATUS_LABELS = { open: 'Open', in_progress: 'In progress', done: 'Done' }
 const PRIORITIES = ['high', 'medium', 'low'];
 /** The menu: panels reachable from the office HUD and the plain page. */
 const MENU = [
-  ['tasks', 'Tasks'], ['newTask', 'New task'], ['routines', 'Routines'], ['duties', 'Duties'],
+  ['dots', 'Dots'], ['tasks', 'Tasks'], ['newTask', 'New task'], ['routines', 'Routines'], ['duties', 'Duties'],
   ['runs', 'Runs'], ['reports', 'Reports'], ['memory', 'Memory'],
 ];
 let uid = 0;
 let dutiesSupported = true;
+let dotsSupported = true;
+let knownDots = [];
 const dutyMenuButtons = new Set();
+const dotMenuButtons = new Set();
 
 class Unauthorized extends Error {}
 class ApiError extends Error {
@@ -138,11 +143,11 @@ function show(title, ...content) {
 }
 
 // Each panel has an address in the hash, so links and the Back button work:
-// #tasks?project=P&status=S, #newTask?project=P, #task/ID, #routines, #duties?status=S, #duty/ID,
+// #dots, #dot/ID, #tasks?project=P&status=S, #newTask?project=P, #task/ID, #routines, #duties?status=S, #duty/ID,
 // #runs?kind=K, #run/ID, #reports, #report/ID, #ceo/SESSION, #memory?q=Q&scope=S.
 // No hash: no panel (the plain page shows tasks).
 const QUERY_ARGS = { tasks: ['project', 'status'], newTask: ['project'], duties: ['status'], runs: ['kind'], memory: ['q', 'scope'] };
-const ID_PANELS = ['task', 'run', 'report', 'ceo', 'duty'];
+const ID_PANELS = ['task', 'run', 'report', 'ceo', 'duty', 'dot'];
 const ARG_DEFAULTS = { status: 'all' };
 
 function toHash(name, args) {
@@ -199,9 +204,33 @@ function setDutiesSupported(available) {
   }
 }
 
+/** Quietly hide or show the Dot entry and update its label (dot name when 1 dot, "Dots" when several). */
+function setDotsState(available, dots = null) {
+  dotsSupported = Boolean(available);
+  if (Array.isArray(dots)) knownDots = dots;
+  const label = dotHudLabel(knownDots);
+  for (const btn of [...dotMenuButtons]) {
+    if (!btn.isConnected) {
+      dotMenuButtons.delete(btn);
+      continue;
+    }
+    btn.hidden = !dotsSupported;
+    btn.textContent = label;
+  }
+  if (!dotsSupported && (current?.[0] === 'dots' || current?.[0] === 'dot')) {
+    if (host?.closable) closePanel();
+    else render('tasks');
+  }
+}
+
 /** Draw a panel; a response that arrives after a newer panel was asked for is dropped. */
 async function render(name, ...args) {
   if ((name === 'duties' || name === 'duty') && !dutiesSupported) {
+    if (host?.closable) closePanel();
+    else if (host) render('tasks');
+    return;
+  }
+  if ((name === 'dots' || name === 'dot') && !dotsSupported) {
     if (host?.closable) closePanel();
     else if (host) render('tasks');
     return;
@@ -220,13 +249,18 @@ async function render(name, ...args) {
       setDutiesSupported(false);
       return;
     }
+    if ((name === 'dots' || name === 'dot') && isDotsApiMissing(err)) {
+      setDotsState(false, []);
+      return;
+    }
     showError(err);
   }
 }
 
-/** Open a panel by name (tasks, newTask, task, routines, duties, duty, runs, run, reports, report, memory) and put it in the hash. */
+/** Open a panel by name (dots, dot, tasks, newTask, task, routines, duties, duty, runs, run, reports, report, memory) and put it in the hash. */
 async function open(name, ...args) {
   if ((name === 'duties' || name === 'duty') && !dutiesSupported) return;
+  if ((name === 'dots' || name === 'dot') && !dotsSupported) return;
   if (!PANELS[name]) return;
   const hash = toHash(name, args);
   if (location.hash !== hash) history.pushState(null, '', hash);
@@ -411,6 +445,7 @@ async function showRoutines() {
 // ---- Duties -------------------------------------------------------------------------------
 
 const DUTY_POLL_MS = 5000;
+const DOT_FAST_POLL_MS = 2500;
 const DUTY_STATUS_FILTER = { all: 'All', active: 'Active', paused: 'Paused', done: 'Done' };
 
 function dutyBadge(duty) {
@@ -418,9 +453,21 @@ function dutyBadge(duty) {
   return el('span', { class: `badge ${info.badge}`, text: info.label });
 }
 
+/** Shared Pause / Resume action for a duty or dot responsibility. */
+async function toggleDutyPause(duty) {
+  const action = duty.status === 'active' ? 'pause' : 'resume';
+  const updated = await api('POST', `/duties/${encodeURIComponent(duty.id)}/${action}`, {});
+  return { action, updated };
+}
+
+/** Shared Run now action for a duty or dot responsibility. */
+async function triggerDutyRun(duty) {
+  return api('POST', `/duties/${encodeURIComponent(duty.id)}/run`, {});
+}
+
 /** Enrich listed duties with their latest run summary and running state when not already present. */
 async function enrichDuties(duties) {
-  const list = Array.isArray(duties) ? duties : [];
+  const list = (Array.isArray(duties) ? duties : []).filter((d) => d && !isHomeDuty(d));
   const targets = list.filter((d) => !Array.isArray(d.runs) && !d.last_run_summary && (d.last_run_at || d.status === 'active')).slice(0, 20);
   if (!targets.length) return list;
   const details = new Map();
@@ -465,13 +512,32 @@ function dutyCard(duty, projectNames, now) {
       : el('span', { class: 'duty-summary muted', text: duty.last_run_at ? `Last run ${formatTime(duty.last_run_at)}` : 'Never run.' }));
 }
 
+async function fetchDotsQuietly() {
+  if (!dotsSupported) return [];
+  try {
+    const list = await api('GET', '/dots');
+    const arr = Array.isArray(list) ? list : [];
+    setDotsState(true, arr);
+    return arr;
+  } catch (err) {
+    if (err instanceof Unauthorized) throw err;
+    if (isDotsApiMissing(err)) {
+      setDotsState(false, []);
+      return [];
+    }
+    return knownDots;
+  }
+}
+
 async function showDuties(status = 'all') {
   const query = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
-  const [rawDuties, projectNames] = await Promise.all([
+  const [rawDuties, projectNames, initialDots] = await Promise.all([
     api('GET', `/duties${query}`),
     projectsMap().catch(() => new Map()),
+    fetchDotsQuietly(),
   ]);
   const initialDuties = await enrichDuties(rawDuties);
+  let dots = initialDots;
 
   const formError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
   const setFormError = (msg) => {
@@ -484,6 +550,12 @@ async function showDuties(status = 'all') {
     read: 'Read (investigate & propose)',
     write: 'Write (may make changes)',
   }));
+  const dotSelect = dotsSupported && dots.length
+    ? el('select', {}, options(['', ...dots.map((d) => d.id)], '', {
+      '': 'No dot',
+      ...Object.fromEntries(dots.map((d) => [d.id, d.name])),
+    }))
+    : null;
   const submitBtn = el('button', { type: 'submit', class: 'primary', text: 'Create duty' });
   const createForm = el('form', {
     class: 'form',
@@ -502,6 +574,7 @@ async function showDuties(status = 'all') {
       try {
         const body = { goal, mode: modeSelect.value };
         if (title) body.title = title;
+        if (dotSelect && dotSelect.value) body.dot = dotSelect.value;
         const created = await api('POST', '/duties', body);
         toast(`Duty "${created.title}" created`);
         changed();
@@ -517,7 +590,10 @@ async function showDuties(status = 'all') {
   },
   formError,
   field('Goal', goalInput),
-  el('div', { class: 'row' }, field('Title (optional)', titleInput), field('Mode', modeSelect)),
+  el('div', { class: 'row' },
+    field('Title (optional)', titleInput),
+    field('Mode', modeSelect),
+    dotSelect ? field('Dot (optional)', dotSelect) : null),
   el('div', { class: 'actions' }, submitBtn));
 
   const statusSelect = el('select', { onchange: () => open('duties', statusSelect.value) },
@@ -527,10 +603,24 @@ async function showDuties(status = 'all') {
   const listWrap = el('div', { class: 'stack' });
   const renderList = (duties) => {
     const now = Date.now();
-    const sorted = sortDuties(duties);
-    listWrap.replaceChildren(sorted.length
-      ? el('ul', { class: 'list' }, sorted.map((d) => el('li', {}, dutyCard(d, projectNames, now))))
-      : el('p', { class: 'muted', text: status && status !== 'all' ? `No ${status} duties.` : 'No duties yet.' }));
+    const visible = (Array.isArray(duties) ? duties : []).filter((d) => d && !isHomeDuty(d));
+    if (!visible.length) {
+      listWrap.replaceChildren(el('p', { class: 'muted', text: status && status !== 'all' ? `No ${status} duties.` : 'No duties yet.' }));
+      return;
+    }
+    if (dotsSupported) {
+      const groups = groupDutiesByDot(visible, dots);
+      listWrap.replaceChildren(...groups.map((group) => el('section', { class: 'duty-group' },
+        el('h3', { class: 'duty-group-head' },
+          group.dotId
+            ? el('button', { type: 'button', class: 'duty-group-link', onclick: () => open('dot', group.dotId), text: group.name })
+            : el('span', { text: group.name }),
+          el('span', { class: 'muted', text: String(group.duties.length) })),
+        el('ul', { class: 'list' }, group.duties.map((d) => el('li', {}, dutyCard(d, projectNames, now)))))));
+      return;
+    }
+    const sorted = sortDuties(visible);
+    listWrap.replaceChildren(el('ul', { class: 'list' }, sorted.map((d) => el('li', {}, dutyCard(d, projectNames, now)))));
   };
   renderList(initialDuties);
 
@@ -541,11 +631,15 @@ async function showDuties(status = 'all') {
     }
     if (document.hidden) return;
     try {
-      const fresh = await enrichDuties(await api('GET', `/duties${query}`));
+      const [freshDuties, freshDots] = await Promise.all([
+        api('GET', `/duties${query}`).then(enrichDuties),
+        fetchDotsQuietly(),
+      ]);
       if (!listWrap.isConnected) return;
+      dots = freshDots;
       pollError.hidden = true;
       pollError.textContent = '';
-      renderList(fresh);
+      renderList(freshDuties);
     } catch (err) {
       if (err instanceof Unauthorized) {
         clearInterval(poll);
@@ -656,12 +750,16 @@ async function showDuty(id) {
     runBtn.disabled = running;
     runBtn.textContent = running ? 'Running…' : 'Run now';
 
+    const dotMatch = dotsSupported && duty.dot_id
+      ? knownDots.find((d) => d.id === duty.dot_id) ?? null
+      : null;
     const settings = [
       ['Mode', duty.mode],
       ['Size', duty.size || 'automatic'],
       ['Persona', duty.persona || 'none'],
       ['Project', duty.project ? projectNameOf(duty.project, projectNames) : 'none'],
       ['Assignee', duty.assignee || 'none'],
+      ...(dotsSupported && duty.dot_id ? [['Dot', dotMatch?.name || duty.dot_id]] : []),
       ['Next check', duty.next_check_at && !info.waiting && duty.status === 'active'
         ? `${nextText} (${formatTime(duty.next_check_at)})`
         : nextText],
@@ -669,7 +767,12 @@ async function showDuty(id) {
       ['Created', formatTime(duty.created_at)],
     ];
     settingsWrap.replaceChildren(el('dl', { class: 'duty-settings' },
-      settings.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: String(v) })])));
+      settings.flatMap(([k, v]) => [
+        el('dt', { text: k }),
+        k === 'Dot' && duty.dot_id
+          ? el('dd', {}, el('button', { type: 'button', class: 'dot-resp-title', onclick: () => open('dot', duty.dot_id), text: String(v) }))
+          : el('dd', { text: String(v) }),
+      ])));
 
     const ordered = orderDutyMessages(messages);
     messagesWrap.replaceChildren(ordered.length
@@ -713,7 +816,7 @@ async function showDuty(id) {
     toggleBtn.disabled = true;
     toggleBtn.textContent = action === 'pause' ? 'Pausing…' : 'Resuming…';
     try {
-      const updated = await api('POST', `/duties/${encoded}/${action}`, {});
+      const { updated } = await toggleDutyPause(duty);
       duty = { ...duty, ...updated };
       syncView();
       toast(action === 'pause' ? 'Duty paused' : 'Duty resumed');
@@ -730,7 +833,7 @@ async function showDuty(id) {
     runBtn.disabled = true;
     runBtn.textContent = 'Starting…';
     try {
-      await api('POST', `/duties/${encoded}/run`, {});
+      await triggerDutyRun(duty);
       toast('Duty run started');
       changed();
       setTimeout(() => { if (rootWrap.isConnected) refreshDuty({ silent: true }); }, 1200);
@@ -839,6 +942,359 @@ async function showDuty(id) {
   );
 
   return [duty.title, rootWrap];
+}
+
+// ---- Dots ---------------------------------------------------------------------------------
+
+function dotMessageItem(msg, dotName) {
+  const meta = dotMessageMeta(msg, dotName);
+  return el('li', { class: meta.itemClass },
+    el('div', { class: 'meta' },
+      el('strong', { text: meta.senderLabel }),
+      meta.kindLabel ? el('span', { class: meta.badgeClass, text: `${meta.kindMarker} ${meta.kindLabel}` }) : null,
+      el('span', { text: formatTime(msg.at) }),
+      meta.role === 'user' ? el('span', { class: 'muted', text: msg.read_at ? 'read' : 'unread' }) : null),
+    el('p', { class: 'duty-msg-text', text: msg.text }));
+}
+
+function dotResponsibilityItem(duty, { projectNames, now, onUpdated, setError, showWaitingQuestion = false }) {
+  const info = dutyStatusOf(duty);
+  const running = isDutyRunning(duty);
+  const summary = dutyLastRunSummary(duty);
+  const nextText = formatDutyNextCheck(duty, now);
+
+  const toggleBtn = el('button', {
+    type: 'button',
+    text: duty.status === 'active' ? 'Pause' : 'Resume',
+  });
+  const runBtn = el('button', {
+    type: 'button',
+    class: 'primary',
+    disabled: running,
+    text: running ? 'Running…' : 'Run now',
+  });
+
+  toggleBtn.addEventListener('click', async () => {
+    const action = duty.status === 'active' ? 'pause' : 'resume';
+    setError('');
+    toggleBtn.disabled = true;
+    toggleBtn.textContent = action === 'pause' ? 'Pausing…' : 'Resuming…';
+    try {
+      await toggleDutyPause(duty);
+      toast(action === 'pause' ? 'Duty paused' : 'Duty resumed');
+      changed();
+      await onUpdated();
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+      toggleBtn.disabled = false;
+      toggleBtn.textContent = duty.status === 'active' ? 'Pause' : 'Resume';
+    }
+  });
+
+  runBtn.addEventListener('click', async () => {
+    setError('');
+    runBtn.disabled = true;
+    runBtn.textContent = 'Starting…';
+    try {
+      await triggerDutyRun(duty);
+      toast('Duty run started');
+      changed();
+      setTimeout(() => { onUpdated(); }, 1000);
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+      runBtn.disabled = false;
+      runBtn.textContent = 'Run now';
+    }
+  });
+
+  const questionText = showWaitingQuestion && duty.waiting_question?.text ? String(duty.waiting_question.text).trim() : '';
+
+  return el('li', { class: `item dot-resp${info.waiting ? ' duty-waiting' : ''}` },
+    el('div', { class: 'head' },
+      el('button', {
+        type: 'button',
+        class: 'dot-resp-title',
+        onclick: () => open('duty', duty.id),
+        text: duty.title,
+      }),
+      el('span', { class: 'badge-group' },
+        dutyBadge(duty),
+        running ? el('span', { class: 'badge running', text: 'Running' }) : null)),
+    el('div', { class: 'meta' },
+      el('span', { text: `${duty.mode} mode` }),
+      el('span', { text: `Next check: ${nextText}` }),
+      duty.project ? el('span', { text: `Project ${projectNameOf(duty.project, projectNames)}` }) : null,
+      duty.persona ? el('span', { text: `Persona ${duty.persona}` }) : null),
+    questionText ? el('p', { class: 'dot-question-quote', text: `? ${questionText}` }) : null,
+    running
+      ? el('p', { class: 'duty-summary', text: summary ? `Run in progress… Last: ${summary}` : 'Run in progress…' })
+      : summary
+        ? el('p', { class: 'duty-summary muted', text: summary })
+        : el('p', { class: 'duty-summary muted', text: duty.last_run_at ? `Last run ${formatTime(duty.last_run_at)}` : 'Never run.' }),
+    el('div', { class: 'dot-resp-actions' },
+      info.waiting ? el('button', { type: 'button', onclick: () => open('duty', duty.id), text: 'Open & reply' }) : null,
+      toggleBtn,
+      runBtn));
+}
+
+async function showDots() {
+  const dots = await api('GET', '/dots');
+  const list = Array.isArray(dots) ? dots : [];
+  setDotsState(true, list);
+  if (list.length === 1) return showDot(list[0].id);
+  if (!list.length) {
+    return ['Dots', el('p', { class: 'muted', text: 'No dots yet. Create one with "crewboss dot add <name>".' })];
+  }
+  const views = await Promise.all(list.map((d) => api('GET', `/dots/${encodeURIComponent(d.id)}`).catch(() => d)));
+  return ['Dots',
+    el('ul', { class: 'list' }, views.map((dot) => {
+      const split = splitDotResponsibilities(dot.responsibilities ?? [], { dotName: dot.name });
+      const needs = split.needsYou.length;
+      const inProg = split.inProgress.length;
+      const active = split.keepingAnEye.length;
+      return el('li', {},
+        el('button', {
+          type: 'button',
+          class: `card duty-card${needs ? ' duty-waiting' : ''}`,
+          onclick: () => open('dot', dot.id),
+        },
+        el('span', { class: 'head-line' },
+          el('span', { class: 'title', text: dot.name }),
+          el('span', { class: 'badge-group' },
+            needs ? el('span', { class: 'badge waiting', text: `${needs} needs you` }) : null,
+            inProg ? el('span', { class: 'badge running', text: `${inProg} in progress` }) : null,
+            !needs && !inProg ? el('span', { class: 'badge active', text: `${active} active` }) : null)),
+        el('span', { class: 'meta' },
+          el('span', { text: `${dot.mode || 'write'} mode` }),
+          el('span', { text: dot.brief_at ? `Daily brief ${dot.brief_at}` : 'No daily brief' }),
+          dot.persona ? el('span', { text: `Persona ${dot.persona}` }) : null),
+        dot.rules?.trim() ? el('span', { class: 'duty-summary muted', text: dot.rules.trim() }) : null));
+    }))];
+}
+
+async function showDot(id) {
+  const encoded = encodeURIComponent(id);
+  const [initialDot, initialMessages, projectNames] = await Promise.all([
+    api('GET', `/dots/${encoded}`),
+    api('GET', `/dots/${encoded}/messages?limit=200`).catch(() => null),
+    projectsMap().catch(() => new Map()),
+  ]);
+  const initialHomeDuty = initialDot.home_duty_id
+    ? await api('GET', `/duties/${encodeURIComponent(initialDot.home_duty_id)}`).catch(() => null)
+    : null;
+
+  let dot = initialDot;
+  let messages = Array.isArray(initialMessages) ? initialMessages : (initialDot.messages ?? []);
+  let homeDuty = initialHomeDuty;
+  let pendingReply = null;
+  let pollTimer = null;
+
+  const rootWrap = el('div', { class: 'stack' });
+  const errorBanner = el('div', { class: 'inline-error', role: 'alert', hidden: true });
+  const setError = (msg) => {
+    errorBanner.textContent = msg || '';
+    errorBanner.hidden = !msg;
+  };
+
+  const profileWrap = el('div');
+  const needsYouWrap = el('div');
+  const inProgressWrap = el('div');
+  const keepingAnEyeWrap = el('div');
+  const inactiveWrap = el('div');
+  const messagesWrap = el('div');
+
+  const syncView = () => {
+    const now = Date.now();
+    const homeRunning = isDutyRunning(homeDuty);
+    const thinking = isDotThinking(messages, pendingReply);
+    if (!thinking && pendingReply) pendingReply = null;
+    const showThinking = thinking || homeRunning;
+
+    const rulesText = typeof dot.rules === 'string' ? dot.rules.trim() : '';
+    profileWrap.replaceChildren(el('div', { class: 'dot-profile' },
+      el('div', { class: 'meta' },
+        el('span', { class: 'badge active', text: `${dot.mode || 'write'} mode` }),
+        el('span', { text: dot.brief_at ? `Daily brief: ${dot.brief_at}` : 'Daily brief: off' }),
+        dot.persona ? el('span', { text: `Persona: ${dot.persona}` }) : null,
+        dot.size ? el('span', { text: `Size: ${dot.size}` }) : null,
+        showThinking ? el('span', { class: 'badge running', text: 'Answering' }) : null),
+      rulesText
+        ? el('div', { class: 'stack-tight' },
+          el('span', { class: 'muted', text: 'Rules' }),
+          el('p', { class: 'dot-rules', text: rulesText }))
+        : el('p', { class: 'muted', text: 'No rules configured.' })));
+
+    const ordered = orderDutyMessages(messages);
+    messagesWrap.replaceChildren(...presentChildren([
+      ordered.length
+        ? el('ul', { class: 'list duty-messages' }, ordered.map((m) => dotMessageItem(m, dot.name)))
+        : el('p', { class: 'muted', text: 'No messages yet. Say hello below.' }),
+      showThinking
+        ? el('div', { class: 'dot-thinking', role: 'status', 'aria-live': 'polite' },
+          el('span', { class: 'dot-thinking-pulse', 'aria-hidden': 'true' }),
+          el('span', { text: `${dot.name} is thinking…` }))
+        : null,
+    ]));
+
+    const split = splitDotResponsibilities(dot.responsibilities ?? [], {
+      homeDuty,
+      homeRunning: showThinking,
+      dotName: dot.name,
+    });
+    const itemOpts = { projectNames, now, onUpdated: () => refreshDot({ silent: true }), setError };
+
+    needsYouWrap.replaceChildren(
+      el('div', { class: 'dot-section-head' },
+        el('h3', { text: 'Needs you' }),
+        el('span', { class: 'muted', text: String(split.needsYou.length) })),
+      split.needsYou.length
+        ? el('ul', { class: 'list' }, split.needsYou.map((d) => dotResponsibilityItem(d, { ...itemOpts, showWaitingQuestion: true })))
+        : el('p', { class: 'muted', text: 'Nothing waiting for your reply.' }));
+
+    inProgressWrap.replaceChildren(
+      el('div', { class: 'dot-section-head' },
+        el('h3', { text: 'In progress' }),
+        el('span', { class: 'muted', text: String(split.inProgress.length) })),
+      split.inProgress.length
+        ? el('ul', { class: 'list' }, split.inProgress.map((item) => (item.isDotTurn
+          ? el('li', { class: 'item dot-resp' },
+            el('div', { class: 'head' },
+              el('strong', { text: item.title }),
+              el('span', { class: 'badge running', text: 'Running' })),
+            el('p', { class: 'duty-summary muted', text: 'Working on your latest conversation turn…' }))
+          : dotResponsibilityItem(item, itemOpts))))
+        : el('p', { class: 'muted', text: 'Nothing running right now.' }));
+
+    keepingAnEyeWrap.replaceChildren(
+      el('div', { class: 'dot-section-head' },
+        el('h3', { text: 'Keeping an eye on' }),
+        el('span', { class: 'muted', text: String(split.keepingAnEye.length) })),
+      split.keepingAnEye.length
+        ? el('ul', { class: 'list' }, split.keepingAnEye.map((d) => dotResponsibilityItem(d, itemOpts)))
+        : el('p', { class: 'muted', text: 'No active responsibilities.' }));
+
+    inactiveWrap.replaceChildren(...presentChildren([
+      split.inactive.length
+        ? el('details', { class: 'panel' },
+          el('summary', { text: `Paused & done (${split.inactive.length})` }),
+          el('ul', { class: 'list' }, split.inactive.map((d) => dotResponsibilityItem(d, itemOpts))))
+        : null,
+    ]));
+  };
+
+  const schedulePoll = (initial = false) => {
+    clearTimeout(pollTimer);
+    if (!initial && !rootWrap.isConnected) return;
+    const fast = Boolean(pendingReply) || isDutyRunning(homeDuty);
+    pollTimer = setTimeout(async () => {
+      if (!rootWrap.isConnected) return;
+      if (!document.hidden) await refreshDot({ silent: true });
+      schedulePoll();
+    }, fast ? DOT_FAST_POLL_MS : DUTY_POLL_MS);
+  };
+
+  const refreshDot = async ({ silent = false } = {}) => {
+    try {
+      const [nextDot, nextMessages] = await Promise.all([
+        api('GET', `/dots/${encoded}`),
+        api('GET', `/dots/${encoded}/messages?limit=200`).catch(() => null),
+      ]);
+      const nextHome = nextDot.home_duty_id
+        ? await api('GET', `/duties/${encodeURIComponent(nextDot.home_duty_id)}`).catch(() => null)
+        : null;
+      if (!rootWrap.isConnected) return;
+      dot = nextDot;
+      messages = Array.isArray(nextMessages) ? nextMessages : (nextDot.messages ?? []);
+      homeDuty = nextHome;
+      if (!isDotThinking(messages, pendingReply)) pendingReply = null;
+      setError('');
+      syncView();
+    } catch (err) {
+      if (err instanceof Unauthorized) {
+        showError(err);
+        return;
+      }
+      if (isDotsApiMissing(err)) {
+        setDotsState(false, []);
+        return;
+      }
+      if (!silent) {
+        setError(err.message);
+        showError(err);
+      } else if (err.status === 404) {
+        setError('This dot no longer exists.');
+      }
+    }
+  };
+
+  const replyInput = el('textarea', {
+    rows: 3,
+    maxlength: 10000,
+    required: true,
+    placeholder: `Message ${dot.name}…`,
+  });
+  const replyBtn = el('button', { type: 'submit', class: 'primary', text: 'Send' });
+  const sendReply = async () => {
+    setError('');
+    const text = replyInput.value.trim();
+    if (!text) {
+      setError('Message cannot be empty.');
+      replyInput.focus();
+      return;
+    }
+    replyBtn.disabled = true;
+    replyBtn.textContent = 'Sending…';
+    try {
+      const created = await api('POST', `/dots/${encoded}/messages`, { text });
+      replyInput.value = '';
+      if (!messages.some((m) => m.id === created.id)) messages = [...messages, created];
+      pendingReply = { afterId: created.id, sentAt: created.at };
+      syncView();
+      changed();
+      schedulePoll();
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+    } finally {
+      replyBtn.disabled = false;
+      replyBtn.textContent = 'Send';
+    }
+  };
+  replyInput.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (!replyBtn.disabled) sendReply();
+    }
+  });
+  const replyForm = el('form', {
+    class: 'form',
+    onsubmit: (e) => {
+      e.preventDefault();
+      sendReply();
+    },
+  },
+  field(`Talk to ${dot.name}`, replyInput),
+  el('div', { class: 'actions' }, replyBtn));
+
+  syncView();
+  schedulePoll(true);
+
+  rootWrap.append(...presentChildren([
+    errorBanner,
+    profileWrap,
+    el('section', {}, el('h3', { text: 'Conversation' }), messagesWrap, replyForm),
+    el('section', {}, needsYouWrap),
+    el('section', {}, inProgressWrap),
+    el('section', {}, keepingAnEyeWrap),
+    inactiveWrap,
+    knownDots.length > 1
+      ? el('p', {}, el('button', { type: 'button', onclick: () => open('dots'), text: 'All dots' }))
+      : null,
+  ]));
+
+  return [dot.name, rootWrap];
 }
 
 // ---- Runs ---------------------------------------------------------------------------------
@@ -1060,8 +1516,8 @@ async function showMemory(q = '', scope = '') {
 }
 
 const PANELS = {
-  tasks: showTasks, newTask: showNewTask, task: showTask, routines: showRoutines, duties: showDuties,
-  duty: showDuty, runs: showRuns, run: showRun, ceo: showCeo, reports: showReports, report: showReport, memory: showMemory,
+  dots: showDots, dot: showDot, tasks: showTasks, newTask: showNewTask, task: showTask, routines: showRoutines,
+  duties: showDuties, duty: showDuty, runs: showRuns, run: showRun, ceo: showCeo, reports: showReports, report: showReport, memory: showMemory,
 };
 
 function menu() {
@@ -1070,11 +1526,12 @@ function menu() {
       const btn = el('button', {
         type: 'button',
         'data-panel': name,
-        hidden: name === 'duties' && !dutiesSupported,
+        hidden: (name === 'duties' && !dutiesSupported) || (name === 'dots' && !dotsSupported),
         onclick: () => open(name),
-        text: label,
+        text: name === 'dots' ? dotHudLabel(knownDots) : label,
       });
       if (name === 'duties') dutyMenuButtons.add(btn);
+      if (name === 'dots') dotMenuButtons.add(btn);
       return btn;
     }));
 }
@@ -1130,6 +1587,16 @@ async function start() {
     }
     if (isDutiesApiMissing(err)) setDutiesSupported(false);
   }
+  try {
+    const dots = await api('GET', '/dots');
+    setDotsState(true, Array.isArray(dots) ? dots : []);
+  } catch (err) {
+    if (err instanceof Unauthorized) {
+      showError(err);
+      return;
+    }
+    if (isDotsApiMissing(err)) setDotsState(false, []);
+  }
   let result;
   try {
     const office = await withTimeout(import('./office.js'), OFFICE_TIMEOUT_MS, 'loading the office');
@@ -1137,6 +1604,9 @@ async function start() {
       api, el, toast, showError, Unauthorized, menu, open, closePanel, withTimeout,
       isDutiesSupported: () => dutiesSupported,
       setDutiesSupported,
+      isDotsSupported: () => dotsSupported,
+      getKnownDots: () => knownDots,
+      setDotsState,
       loadTimeoutMs: OFFICE_TIMEOUT_MS,
       setHost: (h) => { host = h; },
       onChange: (fn) => {
