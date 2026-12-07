@@ -231,7 +231,7 @@ export function layoutZones(zones, { maxRowWidth = 44, gap = 1.5, rowGap = 1.5, 
   let row = { items: [], width: 0, depth: 0 };
   for (const zone of zones) {
     const need = zone.width + (row.items.length ? gap : 0);
-    if (row.items.length && row.width + need > maxRowWidth) {
+    if (row.items.length && row.width + need > maxRowWidth + 1e-9) {
       rows.push(row);
       row = { items: [], width: 0, depth: 0 };
     }
@@ -253,6 +253,126 @@ export function layoutZones(zones, { maxRowWidth = 44, gap = 1.5, rowGap = 1.5, 
     z += r.depth + rowGap;
   }
   return { positions, width, depth: rows.length ? z - rowGap : startZ };
+}
+
+/**
+ * Choose a compact number of grid columns for `count` team rooms:
+ * - Portrait screens: 1 column for 1 room, 2 columns otherwise (avoids a single endless corridor).
+ * - Landscape screens: 1..2 rooms side by side, 3..9 rooms in 3 compact columns, 10+ in 4 columns.
+ */
+export function chooseGridColumns(count, { portrait = false } = {}) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (n <= 1) return 1;
+  if (portrait) return 2;
+  if (n <= 2) return 2;
+  if (n <= 9) return 3;
+  return 4;
+}
+
+/**
+ * Lay out rooms in an explicit compact grid of `columns` columns (centred per row around x = 0),
+ * with short corridors (`gap`, `rowGap`) starting at `startZ`.
+ * Returns `{ positions: Map(key -> { x, z, row, col }), width, depth, columns, rows }`.
+ */
+export function layoutOfficeGrid(zones, {
+  columns, gap = 1.2, rowGap = 1.4, startZ = 9.4, portrait = false,
+} = {}) {
+  const list = Array.isArray(zones) ? zones : [];
+  const cols = Math.max(1, Math.floor(columns ?? chooseGridColumns(list.length, { portrait })));
+  const rows = [];
+  for (let i = 0; i < list.length; i += cols) {
+    const items = list.slice(i, i + cols);
+    const rowW = items.reduce((sum, item, idx) => sum + item.width + (idx ? gap : 0), 0);
+    const rowD = items.reduce((max, item) => Math.max(max, item.depth), 0);
+    rows.push({ items, width: rowW, depth: rowD });
+  }
+  const positions = new Map();
+  let z = startZ;
+  let width = 0;
+  rows.forEach((r, rowIdx) => {
+    let x = -r.width / 2;
+    r.items.forEach((zone, colIdx) => {
+      positions.set(zone.key, { x: x + zone.width / 2, z, row: rowIdx, col: colIdx });
+      x += zone.width + gap;
+    });
+    width = Math.max(width, r.width);
+    z += r.depth + rowGap;
+  });
+  return {
+    positions,
+    width,
+    depth: rows.length ? z - rowGap : startZ,
+    columns: cols,
+    rows: rows.length,
+  };
+}
+
+/**
+ * Tight building footprint around the laid-out team grid: no oversized empty margins or unused floor.
+ */
+export function compactBuildingSize(extent, {
+  minW = 24, minD = 15, sideMargin = 1.8, frontMargin = 1.6,
+} = {}) {
+  return {
+    w: Math.max(minW, Math.ceil((extent?.width ?? 0) + sideMargin * 2)),
+    d: Math.max(minD, Math.ceil((extent?.depth ?? 0) + frontMargin)),
+  };
+}
+
+/**
+ * Placement of the shared common lounge in the back strip beside the executive suite:
+ * uses the space in front of the whiteboard so there is no dead floor between the back wall and the team grid.
+ */
+export function sharedLoungeLayout(roomW, {
+  suiteW = SUITE_W, startZ = 2.3, endZ = 8.1, leftMargin = 2.1, rightGap = 1.1, maxW = 14.5,
+} = {}) {
+  const leftEdge = -roomW / 2 + leftMargin;
+  const rightEdge = roomW / 2 - suiteW - rightGap;
+  const availW = Math.max(6, rightEdge - leftEdge);
+  const w = Math.min(maxW, availW);
+  const x = (leftEdge + rightEdge) / 2;
+  const d = Math.max(4, endZ - startZ);
+  const z = (startZ + endZ) / 2;
+  return { x, z, w, d };
+}
+
+/** Shared common lounge slots: up to 16 resting members arranged in a conversational cluster around the central coffee table & espresso bar. */
+export const MAX_LOUNGE_SLOTS = 16;
+const SHARED_LOUNGE_SLOTS = [
+  // Back 3-seat sofa facing forward
+  { x: -0.9, z: -1.45, rotY: Math.PI, pose: 'seated' },
+  { x: 0.2, z: -1.45, rotY: Math.PI, pose: 'seated' },
+  { x: 1.3, z: -1.45, rotY: Math.PI, pose: 'seated' },
+  // Left 2-seat sofa facing east toward the central coffee table
+  { x: -2.55, z: -0.2, rotY: -Math.PI * 0.5, pose: 'seated' },
+  { x: -2.55, z: 0.95, rotY: -Math.PI * 0.5, pose: 'seated' },
+  // Two right armchairs facing west toward the central coffee table
+  { x: 3.1, z: -0.35, rotY: Math.PI * 0.55, pose: 'seated' },
+  { x: 3.1, z: 1.05, rotY: Math.PI * 0.42, pose: 'seated' },
+  // Two front poufs facing back toward the group
+  { x: -0.6, z: 1.68, rotY: 0.12, pose: 'seated' },
+  { x: 1.15, z: 1.68, rotY: -0.12, pose: 'seated' },
+  // Corner lounge chair
+  { x: 4.55, z: -1.05, rotY: Math.PI * 0.72, pose: 'seated' },
+  // Standing conversational spots around the espresso bar & lounge perimeter
+  { x: -4.45, z: -0.8, rotY: -Math.PI * 0.4, pose: 'standing' },
+  { x: -4.2, z: 0.85, rotY: -Math.PI * 0.35, pose: 'standing' },
+  { x: -1.75, z: 1.85, rotY: -0.3, pose: 'standing' },
+  { x: 2.25, z: 1.85, rotY: 0.3, pose: 'standing' },
+  { x: 4.5, z: 0.45, rotY: Math.PI * 0.5, pose: 'standing' },
+  { x: -3.5, z: -1.6, rotY: -Math.PI * 0.7, pose: 'standing' },
+];
+
+/** Local position, facing angle and pose for slot `index` inside the shared common lounge, scaled to fit `loungeWidth`. */
+export function sharedLoungeSlotPlacement(index, loungeWidth = 13.5) {
+  const slot = SHARED_LOUNGE_SLOTS[Math.min(Math.max(Math.floor(index) || 0, 0), SHARED_LOUNGE_SLOTS.length - 1)];
+  const scaleX = Math.min(1, Math.max(0.55, (loungeWidth - 1.2) / 11.4));
+  return {
+    x: Number((slot.x * scaleX).toFixed(3)),
+    z: slot.z,
+    rotY: slot.rotY,
+    pose: slot.pose,
+  };
 }
 
 const BOX_EDGES = [
@@ -978,6 +1098,33 @@ export function formatTeamMetric(metric) {
   if (latest) return `${name}: ${latest}`;
   if (previous) return `${name}: — (prev ${previous})`;
   return `${name}: —`;
+}
+
+function parseMetricNumber(text) {
+  if (!text) return Number.NaN;
+  const cleaned = String(text).replace(/,/g, '');
+  const match = cleaned.match(/-?\d+(?:\.\d+)?/);
+  return match ? Number(match[0]) : Number.NaN;
+}
+
+/**
+ * Structured metric comparison for prominent room signage:
+ * extracts `{ name, latest, previous, trend: 'up' | 'down' | 'flat' | null }`.
+ */
+export function parseMetricComparison(metric) {
+  if (!metric || typeof metric !== 'object') return null;
+  const name = cleanSingleLine(metric.name) || 'Metric';
+  const latest = cleanSingleLine(metric.latest);
+  const previous = cleanSingleLine(metric.previous);
+  const nLatest = parseMetricNumber(latest);
+  const nPrev = parseMetricNumber(previous);
+  let trend = null;
+  if (Number.isFinite(nLatest) && Number.isFinite(nPrev)) {
+    if (nLatest > nPrev) trend = 'up';
+    else if (nLatest < nPrev) trend = 'down';
+    else trend = 'flat';
+  }
+  return { name, latest: latest || '—', previous, trend };
 }
 
 /** HUD button label for teams: the team's name when there is one team, "Teams" when several (or none). */

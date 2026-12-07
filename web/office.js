@@ -12,11 +12,12 @@
  * textContent, never as HTML. Pure decisions live in logic.js.
  */
 import {
-  BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, MAX_REST_SLOTS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, ZONES_START_Z,
-  appearanceOf, assignSeats, briefPulse, ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, fitFontSize, fitPill,
-  formatElapsed, formatTaskNextCheck, frameBox, hashOf, initialView, isTaskRunning, isTaskStale, layoutLabels,
-  layoutZones, nudgeClearOf, parseTime, planTeamRooms, presentChildren, projectNameOf, projectNamesOf,
-  restSlotPlacement, roomSize, selectCeos, signalPriority, signalsOf, sortRecurringTasks, taskStatusOf,
+  BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, MAX_LOUNGE_SLOTS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W,
+  appearanceOf, assignSeats, briefPulse, ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, chooseGridColumns,
+  compactBuildingSize, fitFontSize, fitPill, formatElapsed, formatTaskNextCheck, frameBox, hashOf,
+  isTaskRunning, isTaskStale, layoutLabels, layoutOfficeGrid, nudgeClearOf, parseMetricComparison, parseTime,
+  planTeamRooms, presentChildren, projectNameOf, projectNamesOf, selectCeos, sharedLoungeLayout,
+  sharedLoungeSlotPlacement, signalPriority, signalsOf, sortRecurringTasks, taskStatusOf,
   viewAvoid, wallLayout, wholeBox, windowZs,
 } from './logic.js';
 
@@ -24,25 +25,26 @@ const THREE_URL = './vendor/three.module.js';
 const ORBIT_URL = './vendor/OrbitControls.js';
 
 const POLL_MS = 5000;
-const WALL_H = 8;
+const WALL_H = 6.2;
 const BACK_Z = 0;
 const MAX_ROOMS = 12;
 const MAX_DESKS = 8;
-const ROOM_W = 11.4;
-const ROOM_HEAD = 1.75;
-const ROOM_ROW_D = 3.5;
-const REST_AREA_D = 2.9;
-const ROOM_SIGN = { w: ROOM_W - 1.5, h: 1.75, y: 1.3 };
+const ROOM_W = 8.8;
+const ROOM_HEAD = 1.2;
+const ROOM_ROW_D = 3.1;
+const GRID_START_Z = SUITE_D + 1.0;
+const ROOM_SIGN = { w: ROOM_W - 0.45, h: 2.02, y: 2.02, tilt: -0.36 };
 const HUD_KEY = 'crewboss.office.hud';
-/** The framed views look at the room three-quarters on, from the front-right and above so the CEO office sits close and the back wall stays clear of the HUD. */
-const VIEW_ANGLE = { elevation: 0.66, azimuth: 0.08, alignTop: false };
-/** On a portrait screen the camera turns so the long side of the room runs up the screen. */
-const VIEW_ANGLE_PORTRAIT = { elevation: 0.95, azimuth: 0, alignTop: true };
-const FLOOR_APRON = 60;
+const CAMERA_FOV = 36;
+/** Compact architectural 3/4 view (~41° elevation) so all rooms fill the screen and signs stay crisp. */
+const VIEW_ANGLE = { elevation: 0.72, azimuth: 0.22, alignTop: false };
+/** On a portrait phone lower elevation lets the 2-column grid fill the tall viewport cleanly below the top bar. */
+const VIEW_ANGLE_PORTRAIT = { elevation: 0.62, azimuth: 0.05, alignTop: false };
+const PLINTH_MARGIN = 0.9;
 /** Height (person-local) of the gem that floats above the raised hand of an agent who signals. */
-const MARK_Y = 2.42;
-const BOARD = { x: 2, y: BOARD_TOP - 2.15, w: 18.8, h: 4.3 }; // placeWall sets the real size (wallLayout)
-const CALENDAR = { x: -17, y: 2.5, w: 9, h: 3.6 };
+const MARK_Y = 2.95;
+const BOARD = { x: 2, y: 3.9, w: 12, h: 2.75 }; // placeWall sets the real size (wallLayout)
+const CALENDAR = { x: -12, y: 2.0, w: 5.6, h: 2.8 };
 const POSTIT = 0.9;
 const COLUMNS = [['open', 'Open'], ['in_progress', 'In progress'], ['done', 'Done']];
 const PRIORITY_COLORS = { high: '#efb39c', medium: '#f1d89a', low: '#cfd8a8' };
@@ -63,7 +65,7 @@ const PALETTE = {
   sky: '#efe7db', ink: '#2b241f', inkSoft: '#6f6357', paper: '#fbf7f0', line: '#d9cdbd',
 };
 const CARPETS = ['#dcc9ad', '#d2b59c', '#c9c2a6', '#cdb9a6', '#d8c19c', '#c5b9a9', '#d3ad97', '#c8bd9b'];
-const CODE_COLORS = ['#f2c48d', '#e7a98d', '#d8d0a8', '#c9b8a6', '#9fb7a4'];
+const CODE_COLORS = ['#fef08a', '#bae6fd', '#86efac', '#fed7aa', '#f8fafc'];
 
 function truncate(text, max) {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -267,16 +269,16 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(PALETTE.sky);
-  scene.fog = new THREE.Fog(PALETTE.sky, 70, 160);
-  const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 400);
-  camera.position.set(0, 24, 30);
+  scene.fog = new THREE.Fog(PALETTE.sky, 115, 260);
+  const camera = new THREE.PerspectiveCamera(CAMERA_FOV, 1, 0.1, 400);
+  camera.position.set(12, 26, 36);
   const controls = new OrbitControls(camera, renderer.domElement);
-  controls.target.set(0, 0, 8);
+  controls.target.set(0, 0, 12);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
   controls.minDistance = 4;
   controls.maxDistance = 120;
-  controls.maxPolarAngle = Math.PI * 0.47;
+  controls.maxPolarAngle = Math.PI * 0.46;
   controls.screenSpacePanning = false;
   controls.addEventListener('change', () => {
     const t = controls.target;
@@ -328,7 +330,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     canvas.height = height;
     const texture = new THREE.CanvasTexture(canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
-    texture.anisotropy = 4;
+    texture.anisotropy = Math.min(8, renderer.capabilities?.getMaxAnisotropy?.() || 4);
     if (repeat) texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
     return { canvas, ctx: canvas.getContext('2d'), texture };
   }
@@ -474,26 +476,32 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     return c.texture;
   }
 
-  /** Lines of "code" that tile vertically; scrolled on the screens of whoever is working. */
+  /** Lines of luminous "code" on a brightly lit screen so working desks read instantly from across the office. */
   function codeTexture(seed) {
     const c = canvasTexture(256, 512, { repeat: true });
     const r = rng(seed);
     const { ctx } = c;
-    ctx.fillStyle = '#2a221d';
+    ctx.fillStyle = '#1f445c';
+    ctx.fillRect(0, 0, 256, 512);
+    // Subtle luminous top header glow inside the monitor so active screens pop clearly against off monitors.
+    const g = ctx.createLinearGradient(0, 0, 256, 0);
+    g.addColorStop(0, 'rgba(186,230,253,0.16)');
+    g.addColorStop(1, 'rgba(254,240,138,0.1)');
+    ctx.fillStyle = g;
     ctx.fillRect(0, 0, 256, 512);
     for (let y = 12; y < 512; y += 18) {
-      let x = 12 + Math.floor(r() * 3) * 22;
-      while (x < 230) {
-        const w = 18 + r() * 60;
+      let x = 12 + Math.floor(r() * 3) * 20;
+      while (x < 236) {
+        const w = 22 + r() * 64;
         ctx.fillStyle = CODE_COLORS[Math.floor(r() * CODE_COLORS.length)];
-        ctx.globalAlpha = 0.85;
-        ctx.fillRect(x, y, w, 8);
+        ctx.globalAlpha = 0.95;
+        ctx.fillRect(x, y, w, 9);
         x += w + 8;
-        if (r() < 0.22) break;
+        if (r() < 0.2) break;
       }
     }
     ctx.globalAlpha = 1;
-    c.texture.repeat.set(1, 0.3);
+    c.texture.repeat.set(1, 0.34);
     c.texture.needsUpdate = true;
     return c.texture;
   }
@@ -604,22 +612,28 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     windowFrame: std('#f4ece0'),
     beam: keep(new THREE.MeshBasicMaterial({ map: beamTexture(), transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false })),
     pool: keep(new THREE.MeshBasicMaterial({ map: glowTexture(), transparent: true, opacity: 0.3, blending: THREE.AdditiveBlending, depthWrite: false })),
+    screenGlow: keep(new THREE.MeshBasicMaterial({ color: '#bae6fd', transparent: true, opacity: 0.24, depthWrite: false })),
+    screenLed: keep(new THREE.MeshBasicMaterial({ color: '#38bdf8', toneMapped: false })),
     mote: keep(new THREE.PointsMaterial({ color: '#fff1d6', size: 0.07, transparent: true, opacity: 0.7, depthWrite: false })),
     leadGold: std('#d4a02c', { roughness: 0.35, metalness: 0.35 }),
     leadRing: keep(new THREE.MeshBasicMaterial({ color: '#d4a02c', transparent: true, opacity: 0.55, depthWrite: false, side: THREE.DoubleSide })),
-    pausedDivider: std('#aba49b', { roughness: 0.95 }),
-    pausedTrim: std('#847d75', { roughness: 0.9 }),
-    restMat: std('#d8cbb7', { roughness: 0.95 }),
+    pausedDivider: std('#b8afa3', { roughness: 0.95 }),
+    pausedTrim: std('#91887e', { roughness: 0.9 }),
+    plinth: std('#d8c8b2', { roughness: 0.92 }),
+    restMat: std('#dfd2be', { roughness: 0.95 }),
+    restBorder: std('#c8b498', { roughness: 0.95 }),
     pausedRestMat: std('#b8b0a5', { roughness: 0.98 }),
-    sofaFabric: std('#b7a089'),
-    sofaCushion: std('#c9b49c'),
-    sofaWood: std('#a77d58'),
+    sofaFabric: std('#b79b80'),
+    sofaCushion: std('#cbb49b'),
+    sofaWood: std('#9d734e'),
+    coffeeBar: std('#8c6748'),
+    espresso: std('#453b34', { roughness: 0.45, metalness: 0.25 }),
   };
   const carpetMap = carpetTexture();
   const carpets = CARPETS.map((c) => keep(new THREE.MeshStandardMaterial({ color: c, map: carpetMap, roughness: 1 })));
-  const pausedCarpet = keep(new THREE.MeshStandardMaterial({ color: '#a8a299', map: carpetMap, roughness: 1 }));
+  const pausedCarpet = keep(new THREE.MeshStandardMaterial({ color: '#c4bcb1', map: carpetMap, roughness: 1 }));
   const codeTextures = [41, 42, 43].map(codeTexture);
-  const screensOn = codeTextures.map((map) => keep(new THREE.MeshBasicMaterial({ map })));
+  const screensOn = codeTextures.map((map) => keep(new THREE.MeshBasicMaterial({ map, toneMapped: false })));
 
   const signalMaterials = Object.fromEntries(Object.entries(SIGNAL_STYLE)
     .map(([kind, style]) => [kind, keep(new THREE.MeshBasicMaterial({ color: style.color, toneMapped: false }))]));
@@ -817,9 +831,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   fill.position.set(-20, 14, 40);
   scene.add(fill);
 
-  // ---- The room (floor, walls, windows, light shafts) -----------------------------------------------
+  // ---- The room (floor, architectural plinth, walls, windows, light shafts) ---------------------------
   const floor = mesh(geo.plane, mat.floor, { shadow: false });
   floor.rotation.x = -Math.PI / 2;
+  const plinth = mesh(unitBox, mat.plinth, { shadow: false, receive: false });
   const backWall = mesh(unitBox, mat.wall, { shadow: false });
   const leftWall = mesh(unitBox, mat.wall, { shadow: false });
   const rightWall = mesh(unitBox, mat.wall, { shadow: false });
@@ -827,8 +842,9 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const skirtLeft = mesh(unitBox, mat.skirting, { shadow: false });
   const skirtRight = mesh(unitBox, mat.skirting, { shadow: false });
   const windows = new THREE.Group();
-  scene.add(floor, backWall, leftWall, rightWall, skirtBack, skirtLeft, skirtRight, windows);
+  scene.add(plinth, floor, backWall, leftWall, rightWall, skirtBack, skirtLeft, skirtRight, windows);
   let shelf = null; // the bookshelf on the left wall, moved with it
+  let sharedLounge = null; // the shared common lounge beside the executive suite, positioned in layoutRoom
   let wallReady = false; // the things on the back wall exist (they are placed by placeWall)
 
   // The executive office: the back-right corner of the room, closed off by low glass partitions
@@ -951,7 +967,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     sill.scale.set(2.9, 0.08, 0.3);
     sill.position.set(0, -1.52, 0.15);
     group.add(sill);
-    group.position.set(side * (room.w / 2 - 0.02), 4.1, z);
+    group.position.set(side * (room.w / 2 - 0.02), 3.4, z);
     group.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2;
     group.userData.side = side;
     windows.add(group);
@@ -965,15 +981,17 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     windows.add(beamGroup);
   }
 
-  /** Set the size of the room (see roomSize in logic.js) and move everything that depends on it. */
+  /** Set the size of the building and move every architectural element cleanly with it. */
   function layoutRoom(w, d) {
     if (w === room.w && d === room.d && windows.children.length) return;
     room.w = w;
     room.d = d;
-    // The floor runs on past the open front and sides of the room, so a framed view never shows its edge.
-    floor.scale.set(w + 2 * FLOOR_APRON, d + FLOOR_APRON, 1);
-    floor.position.set(0, 0, (d + FLOOR_APRON) / 2);
-    floorTex.repeat.set((w + 2 * FLOOR_APRON) / 4, (d + FLOOR_APRON) / 4);
+    // Crisp architectural floorplate: oak parquet strictly inside the office walls over a warm plinth.
+    floor.scale.set(w, d, 1);
+    floor.position.set(0, 0, d / 2);
+    floorTex.repeat.set(w / 4, d / 4);
+    plinth.scale.set(w + PLINTH_MARGIN * 2, 0.24, d + PLINTH_MARGIN * 1.4);
+    plinth.position.set(0, -0.125, d / 2 - 0.15);
     backWall.scale.set(w + 0.8, WALL_H, 0.4);
     backWall.position.set(0, WALL_H / 2, BACK_Z - 0.2);
     for (const [wall, side] of [[leftWall, -1], [rightWall, 1]]) {
@@ -991,10 +1009,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     for (const z of windowZs(-1, d)) buildWindow(-1, z);
     for (const z of windowZs(1, d)) buildWindow(1, z);
     if (shelf) shelf.position.x = -w / 2 + 0.6;
+    if (sharedLounge) sharedLounge.place(w);
     if (wallReady) placeWall(w);
-    sun.position.set(-w / 2 + 4, 26, d * 0.6);
-    sun.target.position.set(0, 0, d * 0.45);
-    Object.assign(sun.shadow.camera, { left: -w * 0.7, right: w / 2 + 2, top: d * 0.8, bottom: -d * 0.8, near: 1, far: 90 });
+    sun.position.set(-w / 2 + 4, 24, d * 0.65);
+    sun.target.position.set(0, 0, d * 0.5);
+    Object.assign(sun.shadow.camera, { left: -w * 0.72, right: w * 0.72, top: d * 0.85, bottom: -d * 0.75, near: 1, far: 90 });
     sun.shadow.camera.updateProjectionMatrix();
   }
   layoutRoom(ROOM_MIN_W, ROOM_MIN_D);
@@ -1037,7 +1056,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   // Clock and recurring tasks calendar.
   const clock = new THREE.Group();
-  clock.position.set(CALENDAR.x, CALENDAR.y + CALENDAR.h / 2 + 1.5, BACK_Z + 0.02);
+  clock.position.set(CALENDAR.x, CALENDAR.y + CALENDAR.h / 2 + 1.15, BACK_Z + 0.02);
   const clockFace = canvasTexture(256, 256);
   {
     const { ctx } = clockFace;
@@ -1055,18 +1074,18 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     }
     clockFace.texture.needsUpdate = true;
   }
-  const clockDisc = new THREE.Mesh(keep(new THREE.CircleGeometry(1.1, 32)),
+  const clockDisc = new THREE.Mesh(keep(new THREE.CircleGeometry(0.85, 32)),
     keep(new THREE.MeshStandardMaterial({ map: clockFace.texture, transparent: true })));
   clockDisc.position.z = 0.06;
   const handMaterial = std(PALETTE.ink);
   const hourHand = new THREE.Mesh(unitBox, handMaterial);
-  hourHand.scale.set(0.08, 0.55, 0.02);
+  hourHand.scale.set(0.07, 0.44, 0.02);
   const minuteHand = new THREE.Mesh(unitBox, handMaterial);
-  minuteHand.scale.set(0.05, 0.85, 0.02);
+  minuteHand.scale.set(0.045, 0.66, 0.02);
   const hourPivot = new THREE.Group();
   const minutePivot = new THREE.Group();
-  hourHand.position.y = 0.25;
-  minuteHand.position.y = 0.4;
+  hourHand.position.y = 0.2;
+  minuteHand.position.y = 0.32;
   hourPivot.add(hourHand);
   minutePivot.add(minuteHand);
   hourPivot.position.z = 0.09;
@@ -1145,39 +1164,83 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   });
 
   /** Place the wall furniture for a room `w` wide (wallLayout) and remember the board size. */
-  let postitsPerRow = 6;
+  let postitsPerRow = 5;
   function placeWall(w) {
-    const l = wallLayout(w, { reserveRight: SUITE_W, calendarW: 7.2, gap: 1.0 });
-    BOARD.x = l.board.x;
-    BOARD.w = l.board.w;
-    BOARD.h = l.board.h;
-    BOARD.y = l.board.y;
-    postitsPerRow = l.perRow;
+    const avail = Math.max(10, w - SUITE_W);
+    let boardX;
+    let boardW;
+    let boardH;
+    let boardY;
+    let calX;
+    let calW;
+    let cabX;
+    let rackX;
+    let perRow;
+    if (avail < 18.5) {
+      // Narrow portrait building: pack back-wall items tightly inside [-w/2, w/2 - SUITE_W] so nothing overflows the left wall.
+      const margin = 0.45;
+      const gap = 0.45;
+      const cabW = 1.4;
+      const rW = 1.6;
+      calW = Math.min(4.0, Math.max(2.6, avail * 0.28));
+      const fixed = margin * 2 + calW + cabW + rW + gap * 3;
+      boardW = Math.max(3.6, avail - fixed);
+      boardH = Math.min(2.6, Math.max(1.8, boardW / 3.2));
+      boardY = WALL_H - 0.65 - boardH / 2;
+      let x = -w / 2 + margin;
+      calX = x + calW / 2;
+      x += calW + gap;
+      boardX = x + boardW / 2;
+      x += boardW + gap;
+      cabX = x + cabW / 2;
+      x += cabW + gap;
+      rackX = x + rW / 2;
+      perRow = Math.max(1, Math.min(3, Math.floor((boardW / 3 - 0.25) / 1.05)));
+    } else {
+      const calWidth = avail < 21 ? 4.8 : 5.6;
+      const gap = avail < 21 ? 0.65 : 0.85;
+      const l = wallLayout(w, { reserveRight: SUITE_W, calendarW: calWidth, gap, margin: 0.6, maxBoard: 15 });
+      boardX = l.board.x;
+      boardW = l.board.w;
+      boardH = l.board.h;
+      boardY = Math.min(l.board.y, WALL_H - 0.55 - boardH / 2);
+      calX = l.calendar.x;
+      calW = l.calendar.w;
+      cabX = l.cabinet.x;
+      rackX = l.rack.x;
+      perRow = l.perRow;
+    }
+    BOARD.x = boardX;
+    BOARD.w = boardW;
+    BOARD.h = boardH;
+    BOARD.y = boardY;
+    postitsPerRow = perRow;
     boardFrame.scale.set(BOARD.w + 0.3, BOARD.h + 0.3, 0.06);
     boardFrame.position.set(BOARD.x, BOARD.y, BACK_Z + 0.03);
     boardFace.scale.set(BOARD.w, BOARD.h, 1);
     boardFace.position.set(BOARD.x, BOARD.y, BACK_Z + 0.065);
-    CALENDAR.x = l.calendar.x;
-    CALENDAR.w = l.calendar.w;
+    CALENDAR.x = calX;
+    CALENDAR.w = calW;
     calendar.scale.set(CALENDAR.w, CALENDAR.h, 1);
     calendar.position.x = CALENDAR.x;
     clock.position.x = CALENDAR.x;
-    cabinet.position.x = l.cabinet.x;
-    rack.position.x = l.rack.x;
+    cabinet.position.x = cabX;
+    rack.position.x = rackX;
   }
   wallReady = true;
   placeWall(room.w);
 
-  // ---- Team rooms, desks, rest areas and characters -----------------------------------------
-  const rooms = new Map(); // room key -> {key, id, isTeam, name, group, rug, carpetMat, dividers, trims, restGroup, restMat, lamp, sign, desks, seats, restSeats, depth, paused, data}
+  // ---- Team rooms, desks, shared common lounge and characters --------------------------------
+  const rooms = new Map(); // room key -> {key, id, isTeam, name, group, rug, carpetMat, dividers, trims, lamp, sign, desks, seats, depth, paused, data}
   const memberChars = new Map(); // member id -> character object
   const adHocPeople = new Map(); // run id -> character object (for runs without a member_id)
+  let loungeSeats = new Map(); // member id -> shared lounge slot index
 
   function makeDesk(index) {
     const group = new THREE.Group();
     const col = index % 2;
     const row = Math.floor(index / 2);
-    group.position.set(col ? 2.5 : -2.5, 0, ROOM_HEAD + 0.9 + row * ROOM_ROW_D);
+    group.position.set(col ? 2.05 : -2.05, 0, ROOM_HEAD + 0.85 + row * ROOM_ROW_D);
     const top = mesh(geo.deskTop, mat.deskTop);
     top.position.y = 0.74;
     group.add(top);
@@ -1194,6 +1257,15 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     bezel.position.set(0, 1.2, -0.2);
     const screen = new THREE.Mesh(geo.screen, mat.screenOff);
     screen.position.set(0, 1.2, -0.17);
+    const screenGlow = decor(new THREE.Mesh(geo.plane, mat.screenGlow));
+    screenGlow.rotation.x = -Math.PI / 2;
+    screenGlow.scale.set(1.05, 0.56, 1);
+    screenGlow.position.set(0, 0.798, 0.14);
+    screenGlow.visible = false;
+    const screenLed = decor(new THREE.Mesh(geo.indicator, mat.screenLed));
+    screenLed.scale.setScalar(0.32);
+    screenLed.position.set(0.42, 0.94, -0.165);
+    screenLed.visible = false;
     const keyboard = mesh(geo.keyboard, mat.keyboard, { shadow: false });
     keyboard.position.set(0, 0.8, 0.2);
     const mouse = mesh(geo.mouse, mat.keyboard, { shadow: false });
@@ -1203,7 +1275,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     mug.position.set(-0.65, 0.84, 0.05);
     const handle = mesh(geo.mugHandle, mat.mug, { shadow: false });
     handle.position.set(-0.61, 0.84, 0.05);
-    group.add(base, neck, bezel, screen, keyboard, mouse, mug, handle);
+    group.add(base, neck, bezel, screen, screenGlow, screenLed, keyboard, mouse, mug, handle);
     const chair = new THREE.Group();
     const seat = mesh(geo.seat, mat.chair);
     seat.position.y = 0.44;
@@ -1216,16 +1288,18 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     chair.add(seat, back, post, star);
     chair.position.set(0, 0, 1.0);
     group.add(chair);
-    return { group, screen, chair, index, col, occupantKey: null };
+    return { group, screen, screenGlow, screenLed, chair, index, col, occupantKey: null };
   }
 
   function setDeskScreen(desk, working, variant) {
     desk.screen.material = working ? screensOn[variant % screensOn.length] : mat.screenOff;
+    if (desk.screenGlow) desk.screenGlow.visible = Boolean(working);
+    if (desk.screenLed) desk.screenLed.visible = Boolean(working);
   }
   function setDeskChair(desk, state) {
-    // Seated: tucked in. Empty: slightly out.
-    if (state === 'working') desk.chair.position.set(0, 0, 0.8);
-    else desk.chair.position.set(0, 0, 1.0);
+    // Seated: tucked neatly for the larger character; empty: slightly angled out.
+    if (state === 'working') desk.chair.position.set(0, 0, 0.86);
+    else desk.chair.position.set(0, 0, 1.06);
     desk.chair.rotation.y = state === 'working' ? 0 : 0.25;
   }
 
@@ -1270,39 +1344,60 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }
 
   /**
-   * The team room's sign: a physical plate on the front of the back wall, showing:
-   * - Line 1: Team name + status pill (PAUSED / N working / M resting) + attention badge if waiting/proposals
-   * - Line 2: Team goal
-   * - Line 3: Headline metric (latest vs previous) or team summary when no metric is configured
+   * The team room's angled sign above the back divider, legible at full-office distance:
+   * - Band 1: Large bold team name + compact status pill (PAUSED / N working / M resting) + attention badge
+   * - Band 2: Highlighted metric bar (latest vs previous with trend) or team summary when no metric is set
+   * - Band 3: Single-line truncated goal
+   * Paused teams use muted warm-stone tones while keeping crisp contrast.
    */
   function makeRoomSign(pick) {
-    const c = canvasTexture(1640, 340);
+    const CW = 1400;
+    const CH = 380;
+    const c = canvasTexture(CW, CH);
     const material = keep(new THREE.MeshBasicMaterial({ map: c.texture, toneMapped: false }));
+    const signGroup = new THREE.Group();
+    signGroup.position.set(0, ROOM_SIGN.y, 0.36);
+    signGroup.rotation.x = ROOM_SIGN.tilt;
+
+    // Warm oak backing board so the tilted sign reads as real architectural signage from any angle.
+    const backing = mesh(unitBox, mat.trim, { shadow: false });
+    backing.scale.set(ROOM_SIGN.w + 0.1, ROOM_SIGN.h + 0.1, 0.07);
+    backing.position.set(0, 0, -0.04);
     const plane = new THREE.Mesh(geo.plane, material);
     plane.scale.set(ROOM_SIGN.w, ROOM_SIGN.h, 1);
-    plane.position.set(0, ROOM_SIGN.y, 0.35 + 0.05 + 0.014);
-    if (pick) plane.userData.pick = pick;
-    else plane.raycast = () => {};
+    plane.position.set(0, 0, 0.005);
+    if (pick) {
+      plane.userData.pick = pick;
+      backing.userData.pick = pick;
+    } else {
+      plane.raycast = () => {};
+      backing.raycast = () => {};
+    }
+    signGroup.add(backing, plane);
+
     let last = '';
     const { ctx } = c;
     const measure = (text, size, weight = 'bold') => {
-      ctx.font = `${weight} ${size}px system-ui, sans-serif`;
+      ctx.font = `${weight} ${size}px system-ui, -apple-system, sans-serif`;
       return ctx.measureText(text).width;
     };
     return {
+      group: signGroup,
       mesh: plane,
+      backing,
       setSign(roomData) {
         const {
-          name, goal, paused, workingCount, members, metricText, openTasksCount, waitingCount, pendingProposalsCount, lead, isTeam,
+          name, goal, paused, workingCount, members, metric, metricText, openTasksCount, waitingCount, pendingProposalsCount, lead, isTeam,
         } = roomData;
         const memberCount = members.length;
         const key = `${name}|${goal}|${paused}|${workingCount}|${memberCount}|${metricText}|${openTasksCount}|${waitingCount}|${pendingProposalsCount}|${lead?.name ?? ''}`;
         if (key === last) return;
         last = key;
-        const paper = paused ? '#e4ddd3' : PALETTE.paper;
-        const ink = paused ? '#675f56' : PALETTE.ink;
-        const inkSoft = paused ? '#82796f' : PALETTE.inkSoft;
-        const border = paused ? '#c5bcb0' : PALETTE.line;
+
+        const paper = paused ? '#eae4dc' : '#fffcf7';
+        const ink = paused ? '#564e46' : '#201915';
+        const inkSoft = paused ? '#6d645b' : '#584d43';
+        const border = paused ? '#bfb6aa' : '#d5c7b4';
         const pillText = paused
           ? 'PAUSED'
           : workingCount > 0
@@ -1311,146 +1406,252 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
               ? `${memberCount} resting`
               : 'quiet';
         const pillAccent = paused
-          ? '#8a8278'
+          ? '#7c7369'
           : workingCount > 0
-            ? STATUS_COLORS.running
-            : '#a59a8a';
+            ? '#2563eb'
+            : '#8d8172';
 
-        ctx.clearRect(0, 0, 1640, 340);
-        roundRect(ctx, 6, 6, 1628, 328, 34);
+        ctx.clearRect(0, 0, CW, CH);
+        roundRect(ctx, 8, 8, CW - 16, CH - 16, 30);
         ctx.fillStyle = paper;
         ctx.fill();
-        ctx.lineWidth = 6;
+        ctx.lineWidth = 7;
         ctx.strokeStyle = border;
         ctx.stroke();
+
+        // Subtle top accent bar along the upper edge for instant active vs paused scanning.
+        ctx.save();
+        roundRect(ctx, 8, 8, CW - 16, CH - 16, 30);
+        ctx.clip();
+        ctx.fillStyle = paused ? '#a9a095' : (workingCount > 0 ? '#2563eb' : '#a8664c');
+        ctx.fillRect(8, 8, CW - 16, 14);
+        ctx.restore();
 
         ctx.textBaseline = 'middle';
         ctx.textAlign = 'left';
 
-        // Top row: status pill (and optional attention pill) on the right, team name on the left.
-        const pill = fitPill(measure(pillText, 54), { pad: 30 });
-        let rightCursor = 1640 - 44;
+        // Band 1: Status pill (right), attention pill (optional), large bold team name (left).
+        const pill = fitPill(measure(pillText, 48), { pad: 28 });
+        let rightCursor = CW - 38;
         const pillX = rightCursor - pill.width;
-        roundRect(ctx, pillX, 34, pill.width, 84, 42);
+        roundRect(ctx, pillX, 42, pill.width, 76, 38);
         ctx.fillStyle = pillAccent;
         ctx.fill();
-        ctx.font = 'bold 54px system-ui, sans-serif';
+        ctx.font = '700 48px system-ui, -apple-system, sans-serif';
         ctx.fillStyle = '#ffffff';
-        ctx.fillText(pillText, pillX + pill.textX, 77);
-        rightCursor = pillX - 20;
+        ctx.fillText(pillText, pillX + pill.textX, 81);
+        rightCursor = pillX - 16;
 
         const attentionCount = (waitingCount || 0) + (pendingProposalsCount || 0);
         if (attentionCount > 0 && !paused) {
           const attText = waitingCount ? `? ${waitingCount}` : `${pendingProposalsCount} prop`;
-          const att = fitPill(measure(attText, 46), { pad: 24 });
+          const att = fitPill(measure(attText, 42), { pad: 22 });
           const attX = rightCursor - att.width;
-          roundRect(ctx, attX, 40, att.width, 72, 36);
-          ctx.fillStyle = STATUS_COLORS.issues;
+          roundRect(ctx, attX, 46, att.width, 68, 34);
+          ctx.fillStyle = '#d97706';
           ctx.fill();
-          ctx.font = 'bold 46px system-ui, sans-serif';
+          ctx.font = '700 42px system-ui, -apple-system, sans-serif';
           ctx.fillStyle = '#ffffff';
-          ctx.fillText(attText, attX + att.textX, 77);
-          rightCursor = attX - 20;
+          ctx.fillText(attText, attX + att.textX, 81);
+          rightCursor = attX - 16;
         }
 
-        const nameMax = Math.max(240, rightCursor - 56);
-        const { px } = fitFontSize((t, size) => measure(t, size), name, nameMax, 92, 46);
-        ctx.font = `bold ${px}px system-ui, sans-serif`;
+        const nameMax = Math.max(260, rightCursor - 48);
+        const { px: namePx } = fitFontSize((t, size) => measure(t, size, '800'), name, nameMax, 94, 56);
+        ctx.font = `800 ${namePx}px system-ui, -apple-system, sans-serif`;
         ctx.fillStyle = ink;
-        ctx.fillText(wrapLines(ctx, name, nameMax, 1)[0] ?? '', 48, 78);
+        ctx.fillText(wrapLines(ctx, name, nameMax, 1)[0] ?? '', 40, 82);
 
-        // Middle row: team goal.
-        const goalLine = goal || (isTeam ? 'No goal set' : 'Ad-hoc runs & independent members');
-        ctx.font = goal ? '44px system-ui, sans-serif' : 'italic 40px system-ui, sans-serif';
-        ctx.fillStyle = goal ? ink : inkSoft;
-        ctx.fillText(wrapLines(ctx, goalLine, 1544, 1)[0] ?? '', 48, 174);
+        // Band 2: Highlighted metric comparison strip (latest vs previous) or concise summary.
+        const stripX = 36;
+        const stripY = 142;
+        const stripW = CW - 72;
+        const stripH = 122;
+        roundRect(ctx, stripX, stripY, stripW, stripH, 18);
+        ctx.fillStyle = paused ? '#dfd8ce' : '#f4e8dc';
+        ctx.fill();
+        ctx.fillStyle = paused ? '#8b8278' : '#a8664c';
+        roundRect(ctx, stripX, stripY, 14, stripH, 7);
+        ctx.fill();
 
-        // Divider hairline above bottom metric/summary strip.
-        ctx.fillStyle = border;
-        ctx.fillRect(48, 224, 1544, 3);
+        const comp = parseMetricComparison(metric);
+        if (comp) {
+          const cy = stripY + stripH / 2 + 1;
+          let x = stripX + 34;
+          const labelMax = 420;
+          ctx.font = '600 44px system-ui, -apple-system, sans-serif';
+          ctx.fillStyle = paused ? '#665e55' : '#6f5140';
+          const labelText = wrapLines(ctx, comp.name, labelMax, 1)[0] ?? comp.name;
+          ctx.fillText(labelText, x, cy);
+          x += ctx.measureText(labelText).width + 26;
 
-        // Bottom row: headline metric (latest vs previous) or summary strip.
-        if (metricText) {
-          const badgeW = measure('METRIC', 32) + 34;
-          roundRect(ctx, 48, 246, badgeW, 56, 14);
-          ctx.fillStyle = paused ? '#9b9388' : '#a8664c';
-          ctx.fill();
-          ctx.font = 'bold 32px system-ui, sans-serif';
-          ctx.fillStyle = '#ffffff';
-          ctx.fillText('METRIC', 65, 275);
-          ctx.font = 'bold 44px system-ui, sans-serif';
+          // Headline current value: large and unmistakable.
+          const prevStr = comp.previous ? `${comp.trend === 'up' ? '▲ ' : comp.trend === 'down' ? '▼ ' : ''}vs ${comp.previous}` : '';
+          const prevW = prevStr ? measure(prevStr, 46, '700') + 26 : 0;
+          const valMax = Math.max(180, stripX + stripW - 28 - x - prevW);
+          const { px: valPx } = fitFontSize((t, size) => measure(t, size, '800'), comp.latest, valMax, 72, 46);
+          ctx.font = `800 ${valPx}px system-ui, -apple-system, sans-serif`;
           ctx.fillStyle = ink;
-          ctx.fillText(wrapLines(ctx, metricText, 1544 - badgeW - 24, 1)[0] ?? '', 48 + badgeW + 24, 275);
+          const valText = wrapLines(ctx, comp.latest, valMax, 1)[0] ?? comp.latest;
+          ctx.fillText(valText, x, cy);
+          x += ctx.measureText(valText).width + 24;
+
+          if (prevStr) {
+            ctx.font = '700 46px system-ui, -apple-system, sans-serif';
+            ctx.fillStyle = paused
+              ? '#6d645b'
+              : comp.trend === 'up'
+                ? '#1f7a3e'
+                : comp.trend === 'down'
+                  ? '#b45309'
+                  : '#65594e';
+            ctx.fillText(wrapLines(ctx, prevStr, Math.max(120, stripX + stripW - 24 - x), 1)[0] ?? '', x, cy + 2);
+          }
         } else {
           const parts = [];
           if (lead?.name) parts.push(`Lead: ${lead.name}`);
           if (memberCount) parts.push(`${memberCount} member${memberCount === 1 ? '' : 's'}`);
-          if (openTasksCount) parts.push(`${openTasksCount} open task${openTasksCount === 1 ? '' : 's'}`);
+          if (openTasksCount) parts.push(`${openTasksCount} open`);
           const foot = parts.join('  ·  ') || 'No members yet';
-          ctx.font = '40px system-ui, sans-serif';
+          ctx.font = '600 48px system-ui, -apple-system, sans-serif';
           ctx.fillStyle = inkSoft;
-          ctx.fillText(wrapLines(ctx, foot, 1544, 1)[0] ?? '', 48, 274);
+          ctx.fillText(wrapLines(ctx, foot, stripW - 56, 1)[0] ?? '', stripX + 34, stripY + stripH / 2 + 1);
         }
+
+        // Band 3: Single-line truncated team goal with generous right padding.
+        const goalLine = goal || (isTeam ? 'No goal set' : 'Ad-hoc runs & independent members');
+        ctx.font = goal ? '500 42px system-ui, -apple-system, sans-serif' : 'italic 40px system-ui, -apple-system, sans-serif';
+        ctx.fillStyle = goal ? inkSoft : (paused ? '#7a7168' : '#7b6e61');
+        ctx.fillText(wrapLines(ctx, goalLine, CW - 116, 1)[0] ?? '', 40, 320);
+
         c.texture.needsUpdate = true;
       },
     };
   }
 
-  /** Build the cozy rest nook at the front of a team room where resting members sit or stand. */
-  function makeRestArea(seed) {
-    const restGroup = new THREE.Group();
-    const restMat = mesh(geo.plane, mat.restMat, { shadow: false });
-    restMat.rotation.x = -Math.PI / 2;
-    restMat.scale.set(9.4, REST_AREA_D - 0.35, 1);
-    restMat.position.y = 0.018;
-    restGroup.add(restMat);
+  /**
+   * Build the single shared common rest lounge beside the executive suite:
+   * two cozy sofas, coffee tables with mugs, flanking armchairs, front poufs, coffee bar counter,
+   * lamps and plants — dynamically sized to fit the building width with room for up to 16 resting members.
+   */
+  function makeSharedLounge() {
+    const group = new THREE.Group();
+    const rugBorder = mesh(geo.plane, mat.restBorder, { shadow: false });
+    rugBorder.rotation.x = -Math.PI / 2;
+    rugBorder.position.y = 0.012;
+    const rug = mesh(geo.plane, mat.restMat, { shadow: false });
+    rug.rotation.x = -Math.PI / 2;
+    rug.position.y = 0.018;
+    group.add(rugBorder, rug);
 
-    // 3-seat sofa along the back-left of the rest area (seats at x = -2.0, -1.0, 0.0; z = -0.55).
-    restGroup.add(
-      box(3.6, 0.42, 0.88, mat.sofaFabric, -1.0, 0.21, -0.62),
-      box(3.6, 0.72, 0.22, mat.sofaFabric, -1.0, 0.56, -0.98),
-      box(0.22, 0.56, 0.88, mat.sofaFabric, -2.75, 0.42, -0.62),
-      box(0.22, 0.56, 0.88, mat.sofaFabric, 0.75, 0.42, -0.62),
-      box(1.06, 0.1, 0.74, mat.sofaCushion, -2.02, 0.45, -0.58),
-      box(1.06, 0.1, 0.74, mat.sofaCushion, -1.0, 0.45, -0.58),
-      box(1.06, 0.1, 0.74, mat.sofaCushion, 0.02, 0.45, -0.58),
+    const furnitureGroup = new THREE.Group();
+    group.add(furnitureGroup);
+
+    const addSofa = (cx, cz, seats = 3, rotY = 0) => {
+      const sofa = new THREE.Group();
+      const totalW = seats * 1.05 + 0.24;
+      sofa.add(
+        box(totalW, 0.42, 0.9, mat.sofaFabric, 0, 0.21, 0),
+        box(totalW, 0.76, 0.22, mat.sofaFabric, 0, 0.56, -0.36),
+        box(0.2, 0.58, 0.9, mat.sofaFabric, -totalW / 2 + 0.08, 0.42, 0),
+        box(0.2, 0.58, 0.9, mat.sofaFabric, totalW / 2 - 0.08, 0.42, 0),
+      );
+      for (let i = 0; i < seats; i += 1) {
+        const sx = (i - (seats - 1) / 2) * 1.05;
+        sofa.add(box(0.98, 0.1, 0.74, mat.sofaCushion, sx, 0.45, 0.04));
+      }
+      sofa.position.set(cx, 0, cz);
+      sofa.rotation.y = rotY;
+      furnitureGroup.add(sofa);
+    };
+    const addArmchair = (ax, az, rotY) => {
+      const armChair = new THREE.Group();
+      armChair.position.set(ax, 0, az);
+      armChair.rotation.y = rotY;
+      armChair.add(
+        box(0.98, 0.42, 0.86, mat.sofaFabric, 0, 0.21, 0),
+        box(0.98, 0.74, 0.2, mat.sofaFabric, 0, 0.56, -0.35),
+        box(0.18, 0.54, 0.86, mat.sofaFabric, -0.49, 0.4, 0),
+        box(0.18, 0.54, 0.86, mat.sofaFabric, 0.49, 0.4, 0),
+        box(0.76, 0.1, 0.68, mat.sofaCushion, 0, 0.45, 0.04),
+      );
+      furnitureGroup.add(armChair);
+    };
+
+    // Conversational L-shaped lounge cluster: back 3-seat sofa + left 2-seat sofa + right armchairs + corner chair.
+    addSofa(0.2, -1.52, 3, 0);
+    addSofa(-2.65, 0.35, 2, Math.PI / 2);
+    addArmchair(3.2, -0.35, -Math.PI * 0.45);
+    addArmchair(3.2, 1.05, -Math.PI * 0.58);
+    addArmchair(4.65, -1.12, -Math.PI * 0.28);
+
+    // Central wooden coffee table with mugs & tray between the sofas and armchairs.
+    furnitureGroup.add(
+      box(2.25, 0.07, 1.15, mat.sofaWood, 0.3, 0.38, 0.25),
+      box(0.07, 0.35, 0.07, mat.sofaWood, -0.7, 0.175, -0.22),
+      box(0.07, 0.35, 0.07, mat.sofaWood, 1.3, 0.175, -0.22),
+      box(0.07, 0.35, 0.07, mat.sofaWood, -0.7, 0.175, 0.72),
+      box(0.07, 0.35, 0.07, mat.sofaWood, 1.3, 0.175, 0.72),
     );
-    // Coffee table with mugs in front of the sofa.
-    restGroup.add(
-      box(1.75, 0.07, 0.75, mat.sofaWood, -0.7, 0.38, 0.35),
-      box(0.07, 0.35, 0.07, mat.sofaWood, -1.48, 0.175, 0.06),
-      box(0.07, 0.35, 0.07, mat.sofaWood, 0.08, 0.175, 0.06),
-      box(0.07, 0.35, 0.07, mat.sofaWood, -1.48, 0.175, 0.64),
-      box(0.07, 0.35, 0.07, mat.sofaWood, 0.08, 0.175, 0.64),
+    for (const [cx, cz] of [[-0.25, 0.1], [0.55, 0.42], [0.95, 0.02]]) {
+      const cup = mesh(geo.mug, mat.mug, { shadow: false });
+      cup.position.set(cx, 0.46, cz);
+      furnitureGroup.add(cup);
+    }
+
+    // Two front poufs facing back toward the coffee table (slots 7 and 8).
+    furnitureGroup.add(
+      box(0.84, 0.42, 0.84, mat.sofaCushion, -0.6, 0.21, 1.68),
+      box(0.84, 0.42, 0.84, mat.sofaCushion, 1.15, 0.21, 1.68),
     );
-    const cup1 = mesh(geo.mug, mat.mug, { shadow: false });
-    cup1.position.set(-1.05, 0.46, 0.3);
-    const cup2 = mesh(geo.mug, mat.mug, { shadow: false });
-    cup2.position.set(-0.32, 0.46, 0.42);
-    restGroup.add(cup1, cup2);
 
-    // Side armchair on the right (slot 3: x = 2.35, z = 0.15, facing left).
-    const armChair = new THREE.Group();
-    armChair.position.set(2.45, 0, 0.15);
-    armChair.rotation.y = -Math.PI / 2;
-    armChair.add(
-      box(0.96, 0.42, 0.84, mat.sofaFabric, 0, 0.21, 0),
-      box(0.96, 0.7, 0.2, mat.sofaFabric, 0, 0.55, -0.34),
-      box(0.18, 0.54, 0.84, mat.sofaFabric, -0.48, 0.4, 0),
-      box(0.18, 0.54, 0.84, mat.sofaFabric, 0.48, 0.4, 0),
-      box(0.76, 0.1, 0.68, mat.sofaCushion, 0, 0.45, 0.04),
+    // Coffee bar counter on the left edge of the lounge with espresso machine & mugs.
+    furnitureGroup.add(
+      box(0.75, 0.88, 2.2, mat.coffeeBar, -5.55, 0.44, -0.1),
+      box(0.82, 0.06, 2.28, mat.deskTop, -5.55, 0.91, -0.1),
+      box(0.42, 0.44, 0.52, mat.espresso, -5.55, 1.15, -0.6),
     );
-    restGroup.add(armChair);
+    for (const mz of [0.25, 0.5, 0.72]) {
+      const m = mesh(geo.mug, mat.mug, { shadow: false });
+      m.position.set(-5.48, 0.99, mz);
+      furnitureGroup.add(m);
+    }
 
-    // Side pouf/chair on the left (slot 4: x = -3.25, z = 0.25, facing right).
-    const pouf = box(0.78, 0.42, 0.78, mat.sofaCushion, -3.32, 0.21, 0.25);
-    restGroup.add(pouf);
+    addPlant(furnitureGroup, -5.4, 1.65, 301);
+    addPlant(furnitureGroup, 5.5, -1.65, 302);
+    addLamp(furnitureGroup, 5.4, 1.55);
 
-    addPlant(restGroup, 4.05, 0.55, seed + 17);
-    // Let hover/click pass through rest furniture so seated/standing resting members are easy to pick.
-    restGroup.traverse((m) => { m.raycast = () => {}; });
-    return { restGroup, restMat };
+    // Let hover/click pass through lounge furniture so resting members are easy to pick.
+    group.traverse((m) => { m.raycast = () => {}; });
+
+    const plate = addLabel('plate', 24, 28, 85);
+    plate.setPlate('Lounge', 'rest area');
+    plate.sprite.position.set(0, 2.55, -1.9);
+    group.add(plate.sprite);
+
+    const peopleGroup = new THREE.Group();
+    group.add(peopleGroup);
+
+    scene.add(group);
+    let current = sharedLoungeLayout(room.w);
+    const place = (w) => {
+      current = sharedLoungeLayout(w);
+      group.position.set(current.x, 0, current.z);
+      rugBorder.scale.set(current.w, current.d, 1);
+      rug.scale.set(current.w - 0.32, current.d - 0.32, 1);
+      const sx = Math.min(1, Math.max(0.55, (current.w - 1.2) / 11.4));
+      furnitureGroup.scale.set(sx, 1, 1);
+    };
+    place(room.w);
+    return {
+      group,
+      peopleGroup,
+      plate,
+      place,
+      get layout() { return current; },
+    };
   }
+  sharedLounge = makeSharedLounge();
 
   function makeTeamRoom(roomData) {
     const { key, name, id, isTeam } = roomData;
@@ -1461,34 +1662,34 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     if (isTeam) rug.userData.pick = { type: 'team', id };
     group.add(rug);
 
-    // Low partition walls framing the team's room: back wall + short side returns.
+    // Compact low partition walls framing the team's room so rooms stay distinct without blocking views.
     const backDiv = mesh(unitBox, mat.divider);
-    backDiv.scale.set(ROOM_W - 0.6, 2.3, 0.1);
-    backDiv.position.set(0, 1.15, 0.35);
+    backDiv.scale.set(ROOM_W - 0.4, 1.15, 0.1);
+    backDiv.position.set(0, 0.575, 0.28);
     const backTrim = mesh(unitBox, mat.trim, { shadow: false });
-    backTrim.scale.set(ROOM_W - 0.5, 0.07, 0.14);
-    backTrim.position.set(0, 2.3, 0.35);
+    backTrim.scale.set(ROOM_W - 0.32, 0.06, 0.14);
+    backTrim.position.set(0, 1.15, 0.28);
     const sideLeft = mesh(unitBox, mat.divider);
-    sideLeft.scale.set(0.1, 1.5, 2.4);
-    sideLeft.position.set(-ROOM_W / 2 + 0.35, 0.75, 1.5);
+    sideLeft.scale.set(0.09, 0.95, 1.6);
+    sideLeft.position.set(-ROOM_W / 2 + 0.24, 0.475, 1.05);
     const sideLeftTrim = mesh(unitBox, mat.trim, { shadow: false });
-    sideLeftTrim.scale.set(0.14, 0.06, 2.45);
-    sideLeftTrim.position.set(-ROOM_W / 2 + 0.35, 1.5, 1.5);
+    sideLeftTrim.scale.set(0.13, 0.05, 1.65);
+    sideLeftTrim.position.set(-ROOM_W / 2 + 0.24, 0.95, 1.05);
     const sideRight = mesh(unitBox, mat.divider);
-    sideRight.scale.set(0.1, 1.5, 2.4);
-    sideRight.position.set(ROOM_W / 2 - 0.35, 0.75, 1.5);
+    sideRight.scale.set(0.09, 0.95, 1.6);
+    sideRight.position.set(ROOM_W / 2 - 0.24, 0.475, 1.05);
     const sideRightTrim = mesh(unitBox, mat.trim, { shadow: false });
-    sideRightTrim.scale.set(0.14, 0.06, 2.45);
-    sideRightTrim.position.set(ROOM_W / 2 - 0.35, 1.5, 1.5);
+    sideRightTrim.scale.set(0.13, 0.05, 1.65);
+    sideRightTrim.position.set(ROOM_W / 2 - 0.24, 0.95, 1.05);
+    if (isTeam) {
+      for (const m of [backDiv, backTrim, sideLeft, sideRight]) m.userData.pick = { type: 'team', id };
+    }
     group.add(backDiv, backTrim, sideLeft, sideLeftTrim, sideRight, sideRightTrim);
 
-    addPlant(group, -ROOM_W / 2 + 0.85, 0.95, hashOf(key));
-    const lamp = addLamp(group, ROOM_W / 2 - 0.85, 0.95);
+    addPlant(group, -ROOM_W / 2 + 0.65, 0.85, hashOf(key));
+    const lamp = addLamp(group, ROOM_W / 2 - 0.65, 0.85);
     const sign = makeRoomSign(isTeam ? { type: 'team', id } : null);
-    group.add(sign.mesh);
-
-    const { restGroup, restMat } = makeRestArea(hashOf(key));
-    group.add(restGroup);
+    group.add(sign.group);
 
     scene.add(group);
     return {
@@ -1501,13 +1702,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       carpetMat,
       dividers: [backDiv, sideLeft, sideRight],
       trims: [backTrim, sideLeftTrim, sideRightTrim],
-      restGroup,
-      restMat,
       lamp,
       sign,
       desks: [],
       seats: new Map(),
-      restSeats: new Map(),
       depth: 0,
       paused: false,
       data: roomData,
@@ -1519,13 +1717,13 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     roomObj.rug.material = paused ? pausedCarpet : roomObj.carpetMat;
     for (const d of roomObj.dividers) d.material = paused ? mat.pausedDivider : mat.divider;
     for (const t of roomObj.trims) t.material = paused ? mat.pausedTrim : mat.trim;
-    roomObj.restMat.material = paused ? mat.pausedRestMat : mat.restMat;
+    roomObj.sign.backing.material = paused ? mat.pausedTrim : mat.trim;
     roomObj.lamp.bulb.visible = !paused;
     roomObj.lamp.pool.visible = !paused;
   }
 
-  /** Give the room `count` desks (two columns, rows towards the front), place the rest area in front, and size the rug. */
-  function sizeRoom(roomObj, count, showRestArea = true) {
+  /** Give the room `count` desks (two columns, compact rows) and fit the rug tightly around them. */
+  function sizeRoom(roomObj, count) {
     while (roomObj.desks.length < count) {
       const desk = makeDesk(roomObj.desks.length);
       roomObj.group.add(desk.group);
@@ -1535,11 +1733,9 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       const desk = roomObj.desks.pop();
       roomObj.group.remove(desk.group);
     }
-    const desksEndZ = ROOM_HEAD + (count / 2) * ROOM_ROW_D + 0.35;
-    roomObj.restGroup.visible = showRestArea;
-    roomObj.restGroup.position.set(0, 0, desksEndZ + REST_AREA_D / 2);
-    roomObj.depth = showRestArea ? desksEndZ + REST_AREA_D + 0.4 : desksEndZ + 0.45;
-    roomObj.rug.scale.set(ROOM_W - 0.2, roomObj.depth, 1);
+    const desksEndZ = ROOM_HEAD + (count / 2) * ROOM_ROW_D + 0.45;
+    roomObj.depth = desksEndZ;
+    roomObj.rug.scale.set(ROOM_W - 0.16, roomObj.depth, 1);
     roomObj.rug.position.set(0, 0.01, roomObj.depth / 2);
   }
 
@@ -1547,7 +1743,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     for (const [id, char] of [...memberChars]) if (char.roomKey === roomObj.key) removeMemberChar(id);
     for (const [id, person] of [...adHocPeople]) if (person.roomKey === roomObj.key) removeAdHocPerson(id);
     for (let i = plants.length - 1; i >= 0; i -= 1) {
-      if (plants[i].parent === roomObj.group || plants[i].parent === roomObj.restGroup) plants.splice(i, 1);
+      if (plants[i].parent === roomObj.group) plants.splice(i, 1);
     }
     freeMaterial(roomObj.sign.mesh.material);
     scene.remove(roomObj.group);
@@ -1567,7 +1763,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const hair = colorMaterial(look.hairColor, { roughness: 0.9 });
     const group = new THREE.Group();
     const model = new THREE.Group();
-    model.scale.setScalar(0.85);
+    // Generous character scale so people read clearly at full-office zoom; CEO slightly taller.
+    model.scale.setScalar(suit ? 1.15 : 1.08);
     const body = new THREE.Group();
     model.add(body);
     group.add(model);
@@ -1582,17 +1779,19 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     }
     let leadCrest = null;
     if (look.lead && !suit) {
-      // Gold collar accent + floating diamond emblem so the team lead stands out at a glance.
+      // Prominent gold collar, floating diamond crest and floor halo so every team lead stands out.
       const collar = mesh(geo.leadCollar, mat.leadGold, { shadow: false, receive: false });
       collar.rotation.x = Math.PI / 2;
+      collar.scale.setScalar(1.18);
       collar.position.y = 1.66;
       body.add(collar);
       leadCrest = decor(new THREE.Mesh(geo.leadBadge, mat.leadGold));
-      leadCrest.position.set(0, 2.38, 0);
+      leadCrest.scale.setScalar(1.45);
+      leadCrest.position.set(0, 2.48, 0);
       body.add(leadCrest);
       const leadRing = decor(new THREE.Mesh(geo.halo, mat.leadRing));
       leadRing.rotation.x = -Math.PI / 2;
-      leadRing.scale.setScalar(0.75);
+      leadRing.scale.setScalar(0.9);
       leadRing.position.set(0, 0.032, 0.06);
       group.add(leadRing);
     }
@@ -1800,7 +1999,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     }
     syncCharLabel(char);
     if ((reducedMotion || urgent) && char.state === 'working') {
-      char.body.position.y = urgent ? -0.28 : -0.34;
+      char.body.position.y = urgent ? -0.34 : -0.4;
       char.arms[1].shoulder.rotation.x = urgent ? 3.05 : 0.5;
       char.arms[1].shoulder.rotation.z = urgent ? 0.62 : 0;
       char.arms[1].elbow.rotation.x = urgent ? 0.04 : 1.0;
@@ -1839,7 +2038,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   /** Seated at a desk, typing. */
   function poseWorking(char) {
     const { desk } = char;
-    char.body.position.y = -0.34;
+    char.body.position.y = -0.4;
     for (const leg of char.legs) {
       leg.hip.rotation.x = Math.PI / 2;
       leg.knee.rotation.x = -Math.PI / 2;
@@ -1850,7 +2049,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       arm.elbow.rotation.x = 1.0;
       arm.elbow.rotation.z = 0;
     }
-    char.group.position.set(0, 0, 0.72);
+    char.group.position.set(0, 0, 0.78);
     char.group.rotation.y = 0;
     char.body.rotation.set(0, 0, 0);
     char.headPivot.rotation.set(0, 0, 0);
@@ -1860,14 +2059,15 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     }
   }
 
-  /** Resting in the room's rest area: seated comfortably on the sofa/chair or standing casually. */
+  /** Resting in the shared common lounge: seated comfortably on a sofa/chair or standing casually. */
   function poseResting(char, slotIndex) {
-    const at = restSlotPlacement(slotIndex);
+    const at = sharedLoungeSlotPlacement(slotIndex, sharedLounge.layout.w);
     char.restPose = at.pose;
+    char.loungeWidth = sharedLounge.layout.w;
     char.group.position.set(at.x, 0, at.z);
     char.group.rotation.y = at.rotY;
     const seated = at.pose === 'seated';
-    char.body.position.y = seated ? -0.36 : 0;
+    char.body.position.y = seated ? -0.42 : 0;
     for (const leg of char.legs) {
       leg.hip.rotation.x = seated ? Math.PI / 2 : 0;
       leg.knee.rotation.x = seated ? -Math.PI / 2 : 0;
@@ -1933,7 +2133,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     const at = ceoPlacement(f.c.state, f.slot);
     f.group.position.set(at.x, 0, at.z);
     f.group.rotation.y = at.rotY;
-    f.body.position.y = seated ? -0.34 : 0;
+    f.body.position.y = seated ? -0.42 : 0;
     for (const leg of f.legs) {
       leg.hip.rotation.x = seated ? Math.PI / 2 : 0;
       leg.knee.rotation.x = seated ? -Math.PI / 2 : 0;
@@ -2079,14 +2279,15 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     drawBoardHeader(counts);
     const shown = new Map();
     const colW = BOARD.w / COLUMNS.length;
+    const maxRows = Math.max(1, Math.min(3, Math.floor((BOARD.h - 0.55) / 1.15)));
     COLUMNS.forEach(([status], col) => {
       const list = byStatus[status].slice().sort((a, b) => (status === 'done'
         ? String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? ''))
         : (PRIORITY_RANK[a.priority] ?? 1) - (PRIORITY_RANK[b.priority] ?? 1)
           || String(b.updated_at ?? '').localeCompare(String(a.updated_at ?? ''))));
-      list.slice(0, postitsPerRow * 3).forEach((task, i) => {
+      list.slice(0, postitsPerRow * maxRows).forEach((task, i) => {
         const x = BOARD.x - BOARD.w / 2 + col * colW + 0.75 + (i % postitsPerRow) * 1.1;
-        const y = BOARD.y + BOARD.h / 2 - 1.15 - Math.floor(i / postitsPerRow) * 1.2;
+        const y = BOARD.y + BOARD.h / 2 - 1.05 - Math.floor(i / postitsPerRow) * 1.15;
         shown.set(String(task.id), { task, x, y });
       });
     });
@@ -2212,9 +2413,51 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       insetRight: avoid.right,
       overlays: portrait ? [] : avoid.overlays,
       pad: portrait ? 0.03 : 0.02,
-      margin: 0.2,
+      margin: portrait ? 0.15 : 0.2,
     });
+    if (portrait) {
+      // Nudge camera/target slightly toward the back so the office sits centered cleanly below the collapsed top HUD bar.
+      f.position.z -= 1.0;
+      f.target.z -= 1.0;
+    }
     flyTo(f.position, f.target, instant);
+  }
+
+  function focusTeamRoom(id) {
+    const roomObj = rooms.get(`team:${id}`);
+    if (!roomObj) {
+      ui.open('team', id);
+      return;
+    }
+    const { x, z: zz } = roomObj.group.position;
+    const box = {
+      minX: x - ROOM_W / 2,
+      maxX: x + ROOM_W / 2,
+      minZ: zz,
+      maxZ: zz + roomObj.depth,
+      height: 3.6,
+    };
+    const portrait = camera.aspect < 0.9;
+    ui.open('team', id);
+    // Reserve space for the side panel (which opens on desktop right) so the zoomed room stays centred in the free view.
+    const vw = renderer.domElement.clientWidth;
+    const vh = renderer.domElement.clientHeight;
+    measureBlockers();
+    const avoid = viewAvoid(blockers, vw, vh);
+    const panelRight = !portrait && vw > 640 ? Math.min(0.45, Math.max(avoid.right, Math.min(440, vw) / Math.max(1, vw))) : avoid.right;
+    const f = frameBox(box, {
+      elevation: portrait ? 0.72 : 0.62,
+      azimuth: portrait ? 0.05 : 0.16,
+      fov: camera.fov,
+      aspect: camera.aspect,
+      insetLeft: avoid.left,
+      insetRight: panelRight,
+      overlays: portrait ? [] : avoid.overlays,
+      pad: 0.05,
+      margin: 0.7,
+    });
+    userMoved = true;
+    flyTo(f.position, f.target);
   }
 
   function focusMember(id) {
@@ -2223,8 +2466,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     scene.updateMatrixWorld(true);
     const at = new THREE.Vector3();
     char.group.getWorldPosition(at);
-    at.y = 1.2;
-    flyTo({ x: at.x, y: at.y + 3.2, z: at.z + 6.5 }, at);
+    at.y = 1.4;
+    flyTo({ x: at.x + 1.5, y: at.y + 4.4, z: at.z + 7.2 }, at);
     ui.open('member', id);
   }
 
@@ -2234,8 +2477,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     scene.updateMatrixWorld(true);
     const at = new THREE.Vector3();
     person.group.getWorldPosition(at);
-    at.y = 1.2;
-    flyTo({ x: at.x, y: at.y + 3.2, z: at.z + 6.5 }, at);
+    at.y = 1.4;
+    flyTo({ x: at.x + 1.5, y: at.y + 4.4, z: at.z + 7.2 }, at);
     ui.open('run', id);
   }
 
@@ -2245,8 +2488,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     scene.updateMatrixWorld(true);
     const at = new THREE.Vector3();
     f.group.getWorldPosition(at);
-    at.y = 1.2;
-    flyTo({ x: at.x - 5.5, y: at.y + 3.4, z: at.z + 6.5 }, at);
+    at.y = 1.4;
+    flyTo({ x: at.x - 5.5, y: at.y + 4.2, z: at.z + 7.2 }, at);
     ui.open('ceo', session);
   }
 
@@ -2282,6 +2525,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
     const targetMembers = new Map(); // member id -> {m, roomObj, mode: 'working'|'resting', deskIndex?, restIndex?}
     const targetAdHoc = new Map(); // run id -> {p, roomObj, deskIndex}
+    const allResting = []; // { m, roomObj } across all teams -> placed in the shared common lounge
 
     for (const r of kept) {
       const roomObj = rooms.get(r.key);
@@ -2299,25 +2543,46 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       ];
       const { seats, count } = assignSeats(roomObj.seats, deskOccupantKeys, 2);
       roomObj.seats = seats;
-      const showRestArea = r.isTeam || r.members.length > 0;
-      sizeRoom(roomObj, Math.max(count, roomObj.desks.length), showRestArea);
-
-      // Rest-area occupants: resting members of this room (capped at MAX_REST_SLOTS).
-      const restingList = r.restingMembers.slice(0, MAX_REST_SLOTS);
-      const { seats: restSeats } = assignSeats(roomObj.restSeats, restingList.map((m) => m.id), 1);
-      roomObj.restSeats = restSeats;
+      sizeRoom(roomObj, count);
 
       for (const m of workingList) {
         targetMembers.set(m.id, { m, roomObj, mode: 'working', deskIndex: seats.get(`member:${m.id}`) });
       }
-      for (const m of restingList) {
-        targetMembers.set(m.id, { m, roomObj, mode: 'resting', restIndex: restSeats.get(m.id) });
+      for (const m of r.restingMembers) {
+        allResting.push({ m, roomObj });
       }
       for (const p of adHocList) {
         targetAdHoc.set(p.run.id, { p, roomObj, deskIndex: seats.get(`run:${p.run.id}`) });
       }
       roomObj.sign.setSign(r);
     }
+
+    // Compact grid layout first so the building & shared lounge know their final width before seating resting members.
+    const portrait = camera.aspect < 0.9;
+    const cols = chooseGridColumns(kept.length, { portrait });
+    const roomGap = portrait ? 1.0 : 1.3;
+    const rowGap = portrait ? 1.7 : 2.05;
+    const placed = layoutOfficeGrid(
+      kept.map((r) => ({ key: r.key, width: ROOM_W, depth: rooms.get(r.key).depth })),
+      { columns: cols, gap: roomGap, rowGap, startZ: GRID_START_Z, portrait },
+    );
+    const minBuildingW = portrait ? 22 : 28;
+    const size = compactBuildingSize(placed, { minW: minBuildingW, minD: 15, sideMargin: portrait ? 1.3 : 1.8, frontMargin: 1.5 });
+    layoutRoom(size.w, size.d);
+    for (const r of kept) {
+      const roomObj = rooms.get(r.key);
+      const at = placed.positions.get(r.key);
+      roomObj.group.position.set(at.x, 0, at.z);
+    }
+
+    // Shared common lounge occupants: all resting members from every team (stable slots, capped at MAX_LOUNGE_SLOTS).
+    const restingCapped = allResting.slice(0, MAX_LOUNGE_SLOTS);
+    const { seats: nextLoungeSeats } = assignSeats(loungeSeats, restingCapped.map(({ m }) => m.id), 1);
+    loungeSeats = nextLoungeSeats;
+    for (const { m, roomObj } of restingCapped) {
+      targetMembers.set(m.id, { m, roomObj, mode: 'resting', restIndex: loungeSeats.get(m.id) });
+    }
+    sharedLounge.plate.setPlate('Lounge', allResting.length ? `${allResting.length} resting` : 'common area');
 
     // Remove members that disappeared or whose lead status changed (rebuild figure with/without lead crest).
     for (const [id, char] of [...memberChars]) {
@@ -2332,7 +2597,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       }
     }
 
-    // Place / update member characters (working at desks or resting in their room's rest area).
+    // Place / update member characters (working at desks or resting in the shared common lounge).
     for (const [id, { m, roomObj, mode, deskIndex, restIndex }] of targetMembers) {
       let char = memberChars.get(id);
       if (!char) {
@@ -2355,10 +2620,14 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
           poseWorking(char);
         }
       } else {
-        if (char.state !== 'resting' || char.restSlot !== restIndex || char.group.parent !== roomObj.restGroup) {
+        const needsRepose = char.state !== 'resting'
+          || char.restSlot !== restIndex
+          || char.group.parent !== sharedLounge.peopleGroup
+          || char.loungeWidth !== sharedLounge.layout.w;
+        if (needsRepose) {
           releaseDesk(char);
           char.restSlot = restIndex;
-          roomObj.restGroup.add(char.group);
+          sharedLounge.peopleGroup.add(char.group);
           char.state = 'resting';
           poseResting(char, restIndex);
         }
@@ -2390,23 +2659,6 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       setSignal(person, signals.get(id));
       refreshAdHocText(person, now);
     }
-
-    // Layout: team rooms in centred rows, growing the office floor to fit.
-    const perRow = camera.aspect < 0.9 ? 1 : 2;
-    const roomGap = perRow > 1 ? 2.4 : 1.5;
-    const rowWidth = ROOM_W * perRow + (perRow - 1) * roomGap;
-    const placed = layoutZones(kept.map((r) => ({ key: r.key, width: ROOM_W, depth: rooms.get(r.key).depth })),
-      { startZ: ZONES_START_Z, gap: roomGap, maxRowWidth: rowWidth });
-    const size = roomSize(placed);
-    layoutRoom(size.w, size.d);
-    const focalCenter = (BOARD.x - BOARD.w / 2 + size.w / 2) / 2 + 0.1;
-    const maxShift = Math.max(0, size.w / 2 - rowWidth / 2 - 1.5);
-    const roomShiftX = perRow > 1 ? Math.max(-maxShift, Math.min(maxShift, focalCenter)) : 0;
-    for (const r of kept) {
-      const roomObj = rooms.get(r.key);
-      const at = placed.positions.get(r.key);
-      roomObj.group.position.set(at.x + roomShiftX, 0, at.z);
-    }
     updateFrames(kept);
 
     updatePostits(tasks, projectNames);
@@ -2415,7 +2667,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     updateHud();
   }
 
-  /** The boxes the camera can frame: the rooms with working people (or all rooms), and the whole office. */
+  /** The boxes the camera can frame: the whole compact office (initial view) and the busy rooms. */
   function updateFrames(kept) {
     const roomBox = (r) => {
       const roomObj = rooms.get(r.key);
@@ -2425,7 +2677,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         maxX: x + ROOM_W / 2,
         minZ: zz,
         maxZ: zz + roomObj.depth,
-        height: 2.8,
+        height: 3.5,
       };
     };
     const unionOf = (boxes) => ({
@@ -2433,26 +2685,36 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       maxX: Math.max(...boxes.map((b) => b.maxX)),
       minZ: Math.min(...boxes.map((b) => b.minZ)),
       maxZ: Math.max(...boxes.map((b) => b.maxZ)),
-      height: 3.4,
+      height: 3.6,
     });
     const busy = kept.filter((r) => r.workingCount > 0);
     const activeRooms = busy.length ? busy : kept.filter((r) => !r.paused);
     if (activeRooms.length) {
       const roomBoxes = activeRooms.map(roomBox);
-      const extras = [
-        { minX: BOARD.x - BOARD.w / 2, maxX: room.w / 2 - SUITE_W, minZ: BACK_Z, maxZ: 1.2, height: BOARD_TOP },
-        { minX: room.w / 2 - SUITE_W, maxX: room.w / 2, minZ: BACK_Z, maxZ: SUITE_D, height: 4.5 },
-      ];
-      frames.busy = [...roomBoxes, ...extras];
-      const u = unionOf(roomBoxes);
-      frames.busyPortrait = [u, { minX: u.minX, maxX: u.maxX, minZ: BACK_Z, maxZ: BACK_Z, height: WALL_H }];
+      frames.busy = roomBoxes;
+      frames.busyPortrait = [unionOf(roomBoxes)];
     } else {
       frames.busy = null;
       frames.busyPortrait = null;
     }
-    frames.all = wholeBox(room, { wallH: WALL_H });
-    const view = frames.busy ? initialView(busy.length) : 'all';
-    const key = `${view}${JSON.stringify(frames[view])}`;
+    // Frame the full compact office tightly: rooms + shared lounge + CEO suite + back wall.
+    const allBoxes = kept.length
+      ? [
+        ...kept.map(roomBox),
+        {
+          minX: sharedLounge.layout.x - sharedLounge.layout.w / 2,
+          maxX: sharedLounge.layout.x + sharedLounge.layout.w / 2,
+          minZ: sharedLounge.layout.z - sharedLounge.layout.d / 2,
+          maxZ: sharedLounge.layout.z + sharedLounge.layout.d / 2,
+          height: 2.6,
+        },
+        { minX: room.w / 2 - SUITE_W, maxX: room.w / 2, minZ: BACK_Z, maxZ: SUITE_D, height: 3.4 },
+        { minX: -room.w / 2, maxX: room.w / 2, minZ: BACK_Z, maxZ: 0.8, height: WALL_H },
+      ]
+      : wholeBox(room, { wallH: WALL_H });
+    frames.all = allBoxes;
+    const view = 'all';
+    const key = `${view}|${camera.aspect < 0.9 ? 'P' : 'L'}|${JSON.stringify(frames[view])}`;
     if (key !== framedKey && (!framedKey || !userMoved)) {
       frameCamera(view, !framedKey);
       framedKey = key;
@@ -2782,8 +3044,16 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const onPointerUp = (event) => {
     if (!downAt || Math.hypot(event.clientX - downAt[0], event.clientY - downAt[1]) > 6) return;
     downAt = null;
+    cancelAnimationFrame(hoverFrame);
+    hoverFrame = 0;
+    tip.hidden = true;
     const pick = pickAt(event);
-    if (pick) ui.open(pick.type, ...(pick.id === undefined ? [] : [pick.id]));
+    if (!pick) return;
+    if (pick.type === 'team') focusTeamRoom(pick.id);
+    else if (pick.type === 'member') focusMember(pick.id);
+    else if (pick.type === 'run') focusAdHoc(pick.id);
+    else if (pick.type === 'ceo') focusCeo(pick.id);
+    else ui.open(pick.type, ...(pick.id === undefined ? [] : [pick.id]));
   };
   const onWheel = () => {
     userMoved = true;
@@ -2837,6 +3107,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   });
 
   // ---- Size, animation, visibility ------------------------------------------------------------
+  let lastPortrait = null;
   function resize() {
     const top = root.getBoundingClientRect().top + window.scrollY;
     root.style.height = `${Math.max(360, window.innerHeight - top)}px`;
@@ -2847,6 +3118,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
     measureBlockers();
+    const isPortrait = camera.aspect < 0.9;
+    if (lastPortrait !== null && isPortrait !== lastPortrait && state.updated) {
+      applyData();
+    }
+    lastPortrait = isPortrait;
   }
   const resizeObserver = new ResizeObserver(resize);
   resizeObserver.observe(root);
@@ -2896,7 +3172,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         const ph = char.phase;
         const [left, right] = char.arms;
         if (char.signal && char.signal.kind !== 'note') {
-          char.body.position.y = -0.28;
+          char.body.position.y = -0.34;
           left.shoulder.rotation.x = 0.5;
           left.elbow.rotation.x = 1.0;
           right.shoulder.rotation.x = 3.05;
@@ -2908,7 +3184,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
           char.body.rotation.x = -0.06;
         } else {
           const stretch = briefPulse((t + ph * 7) % 31, 26, 3);
-          char.body.position.y = -0.34;
+          char.body.position.y = -0.4;
           right.shoulder.rotation.z = 0;
           right.elbow.rotation.z = 0;
           left.shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph) * 0.04 * (1 - stretch) - stretch * 3.2;
@@ -2929,21 +3205,21 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         }
         if (char.leadCrest) {
           char.leadCrest.rotation.y = t * 1.1 + ph;
-          char.leadCrest.position.y = 2.38 + Math.sin(t * 2 + ph) * 0.04;
+          char.leadCrest.position.y = 2.48 + Math.sin(t * 2 + ph) * 0.05;
         }
       };
       for (const char of memberChars.values()) {
         if (char.state === 'working') {
           animateWorking(char);
         } else {
-          // Resting in the rest area: calm breathing and gentle look-around.
+          // Resting in the shared lounge: calm breathing and gentle look-around.
           const ph = char.phase;
           char.headPivot.rotation.y = Math.sin(t * 0.35 + ph) * 0.32;
           char.headPivot.rotation.x = Math.sin(t * 0.5 + ph) * 0.04;
           char.body.rotation.x = Math.sin(t * 1.1 + ph) * 0.014;
           if (char.leadCrest) {
             char.leadCrest.rotation.y = t * 0.8 + ph;
-            char.leadCrest.position.y = 2.38 + Math.sin(t * 1.8 + ph) * 0.03;
+            char.leadCrest.position.y = 2.48 + Math.sin(t * 1.8 + ph) * 0.04;
           }
         }
       }

@@ -8,10 +8,13 @@ import {
   CEO_DESK_X, CEO_JACKETS, CEO_SLOT_Z, MAX_CEOS, SUITE_D, SUITE_W, ceoAgentSet, ceoLook, ceoPlacement,
   ceoHudLine, ceoLabelOf, directingText, selectCeos, wholeBox, windowZs,
   isTaskStale, projectNameOf, projectNamesOf,
-  MAX_REST_SLOTS, buildMemberState, conversationMessageMeta, describeRunWork, formatRelativeNext,
+  MAX_LOUNGE_SLOTS, MAX_REST_SLOTS, buildMemberState, chooseGridColumns, compactBuildingSize,
+  conversationMessageMeta, describeRunWork, formatRelativeNext,
   formatTaskCadence, formatTaskNextCheck, formatTeamMetric, groupRecurringTasksByTeam, isRecurringTask,
-  isTaskRunning, isTeamThinking, memberLastRun, memberLastRunSummary, memberRunsFor, orderMessages,
-  planTeamRooms, restSlotPlacement, sortRecurringTasks, splitTeamActivity, taskLastRunSummary, taskStatusOf,
+  isTaskRunning, isTeamThinking, layoutOfficeGrid, memberLastRun, memberLastRunSummary, memberRunsFor,
+  orderMessages, parseMetricComparison,
+  planTeamRooms, restSlotPlacement, sharedLoungeLayout, sharedLoungeSlotPlacement, sortRecurringTasks,
+  splitTeamActivity, taskLastRunSummary, taskStatusOf,
   teamHudLabel, teamMetricOf,
 } from '../web/logic.js';
 
@@ -1112,4 +1115,86 @@ test('0.4 web assets have no legacy dot/duty/routine/finished_at endpoints or wo
   const css = readFileSync(new URL('../web/app.css', import.meta.url), 'utf8');
   assert.match(css, /\.office\s+\.hud\s+\.pip\s*\{/, 'HUD status indicator uses scoped .pip rule');
   assert.match(css, /\.conv-msg\.from-agent\b/, 'conversation outgoing bubble style matches .conv-msg.from-agent');
+});
+
+test('layoutZones tolerates floating-point exact row fit (e.g. 2 * 11.4 + 2.4 === 25.2)', () => {
+  const two = layoutZones(
+    [{ key: 'a', width: 11.4, depth: 5 }, { key: 'b', width: 11.4, depth: 5 }],
+    { gap: 2.4, maxRowWidth: 11.4 * 2 + 2.4, startZ: 9 },
+  );
+  assert.equal(two.positions.get('a').z, 9);
+  assert.equal(two.positions.get('b').z, 9, 'both rooms stay on the same row despite IEEE 754 rounding');
+});
+
+test('chooseGridColumns and layoutOfficeGrid pack 8 rooms into a compact 3-column desktop grid and 2-column portrait grid', () => {
+  assert.equal(chooseGridColumns(1), 1);
+  assert.equal(chooseGridColumns(2), 2);
+  assert.equal(chooseGridColumns(3), 3);
+  assert.equal(chooseGridColumns(8), 3);
+  assert.equal(chooseGridColumns(9), 3);
+  assert.equal(chooseGridColumns(10), 4);
+  assert.equal(chooseGridColumns(8, { portrait: true }), 2);
+  assert.equal(chooseGridColumns(1, { portrait: true }), 1);
+
+  const eight = Array.from({ length: 8 }, (_, i) => ({ key: `t${i + 1}`, width: 8.8, depth: 4.8 }));
+  const desktop = layoutOfficeGrid(eight, { gap: 1.2, rowGap: 1.4, startZ: 9.4 });
+  assert.equal(desktop.columns, 3);
+  assert.equal(desktop.rows, 3);
+  // Row 0 has 3 rooms centred around 0; row 2 has 2 rooms centred around 0.
+  assert.equal(desktop.positions.get('t1').row, 0);
+  assert.equal(desktop.positions.get('t2').x, 0);
+  assert.equal(desktop.positions.get('t3').row, 0);
+  assert.equal(desktop.positions.get('t4').row, 1);
+  assert.equal(desktop.positions.get('t7').row, 2);
+  assert.ok(Math.abs(desktop.positions.get('t7').x + desktop.positions.get('t8').x) < 1e-9, 'last row is symmetric around x=0');
+  assert.ok(Math.abs(desktop.width - (8.8 * 3 + 1.2 * 2)) < 1e-9);
+  assert.ok(Math.abs(desktop.depth - (9.4 + 4.8 * 3 + 1.4 * 2)) < 1e-9);
+
+  // Portrait stacks into 2 columns x 4 rows instead of an 8-row corridor.
+  const portrait = layoutOfficeGrid(eight, { gap: 1.2, rowGap: 1.4, startZ: 9.4, portrait: true });
+  assert.equal(portrait.columns, 2);
+  assert.equal(portrait.rows, 4);
+  assert.ok(portrait.width < desktop.width);
+
+  // Tight building size adapts to the grid without huge empty margins.
+  const bDesk = compactBuildingSize(desktop, { minW: 24, minD: 15, sideMargin: 1.8, frontMargin: 1.6 });
+  assert.equal(bDesk.w, 33);
+  assert.equal(bDesk.d, 29);
+  const small = compactBuildingSize(layoutOfficeGrid(eight.slice(0, 2), { gap: 1.2, rowGap: 1.4, startZ: 9.4 }));
+  assert.equal(small.w, 24);
+  assert.equal(small.d, 16);
+});
+
+test('sharedLoungeLayout and sharedLoungeSlotPlacement keep resting members inside the shared lounge without overlapping the suite', () => {
+  for (const roomW of [24, 33, 44]) {
+    const lounge = sharedLoungeLayout(roomW);
+    assert.ok(lounge.x - lounge.w / 2 >= -roomW / 2 + 1.5, `clear of left wall at w=${roomW}`);
+    assert.ok(lounge.x + lounge.w / 2 <= roomW / 2 - SUITE_W - 0.5, `clear of executive suite at w=${roomW}`);
+    assert.ok(lounge.w >= 6 && lounge.d >= 4);
+    const slots = Array.from({ length: MAX_LOUNGE_SLOTS }, (_, i) => sharedLoungeSlotPlacement(i, lounge.w));
+    const coords = new Set(slots.map((s) => `${s.x},${s.z}`));
+    assert.equal(coords.size, MAX_LOUNGE_SLOTS, `all ${MAX_LOUNGE_SLOTS} lounge slots distinct at w=${roomW}`);
+    for (const s of slots) {
+      assert.ok(Math.abs(s.x) <= lounge.w / 2, `slot x=${s.x} inside lounge width ${lounge.w}`);
+      assert.ok(Math.abs(s.z) <= lounge.d / 2, `slot z=${s.z} inside lounge depth ${lounge.d}`);
+    }
+  }
+  assert.deepEqual(sharedLoungeSlotPlacement(-5, 13.5), sharedLoungeSlotPlacement(0, 13.5));
+  assert.deepEqual(sharedLoungeSlotPlacement(99, 13.5), sharedLoungeSlotPlacement(MAX_LOUNGE_SLOTS - 1, 13.5));
+});
+
+test('parseMetricComparison extracts latest, previous and numeric trend direction', () => {
+  assert.deepEqual(parseMetricComparison({ name: 'Visits/day', latest: '1,420', previous: '1,180' }), {
+    name: 'Visits/day', latest: '1,420', previous: '1,180', trend: 'up',
+  });
+  assert.deepEqual(parseMetricComparison({ name: 'Active lots', latest: '615', previous: '640' }), {
+    name: 'Active lots', latest: '615', previous: '640', trend: 'down',
+  });
+  assert.deepEqual(parseMetricComparison({ name: 'Guides', latest: '94', previous: '94' }), {
+    name: 'Guides', latest: '94', previous: '94', trend: 'flat',
+  });
+  assert.deepEqual(parseMetricComparison({ name: 'Errors', latest: '0', previous: '' }), {
+    name: 'Errors', latest: '0', previous: '', trend: null,
+  });
+  assert.equal(parseMetricComparison(null), null);
 });

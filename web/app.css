@@ -1,34 +1,18 @@
-/* crewboss web UI: sober, mobile first, light and dark following the system. */
+/* crewboss web UI: sober, mobile first, single coherent warm palette matching the 3D office. */
 :root {
-  --bg: #ffffff;
-  --surface: #f6f8fa;
-  --border: #d0d7de;
-  --text: #1f2328;
-  --muted: #57606a;
-  --accent: #0b5cad;
+  --bg: #fbf7f0;
+  --surface: #f4ece1;
+  --border: #dfd3c2;
+  --text: #2b241f;
+  --muted: #65594e;
+  --accent: #94533a;
   --accent-text: #ffffff;
   --danger: #b42318;
-  --ok: #1a7f37;
-  --warn: #9a6700;
-  --focus: #0b5cad;
+  --ok: #1f7a3e;
+  --warn: #9a5b00;
+  --focus: #94533a;
   --radius: 8px;
-  color-scheme: light dark;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0d1117;
-    --surface: #161b22;
-    --border: #3d444d;
-    --text: #e6edf3;
-    --muted: #9da7b3;
-    --accent: #58a6ff;
-    --accent-text: #0d1117;
-    --danger: #ff7b72;
-    --ok: #56d364;
-    --warn: #e3b341;
-    --focus: #79c0ff;
-  }
+  color-scheme: light;
 }
 
 * { box-sizing: border-box; }
@@ -247,16 +231,16 @@ body.office-mode main { max-width: none; padding: 0; }
 .office canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 .office .hud {
   position: absolute;
-  left: 14px;
-  top: 14px;
-  width: min(256px, calc(100% - 28px));
-  padding: 10px 11px 9px;
+  left: 12px;
+  top: 12px;
+  width: min(232px, calc(100% - 24px));
+  padding: 9px 10px 8px;
   border: 1px solid var(--o-line);
-  border-radius: 13px;
+  border-radius: 12px;
   background: var(--o-paper);
   color: var(--o-ink);
-  font-size: 0.78rem;
-  line-height: 1.35;
+  font-size: 0.76rem;
+  line-height: 1.32;
   box-shadow: 0 10px 28px rgb(80 55 30 / 0.11);
   backdrop-filter: blur(6px);
 }
@@ -303,13 +287,13 @@ body.office-mode main { max-width: none; padding: 0; }
   top: 0;
   right: 0;
   bottom: 0;
-  width: min(480px, 100%);
+  width: min(440px, 100%);
   overflow: auto;
   padding: 16px;
-  background: var(--surface);
+  background: var(--bg);
   color: var(--text);
   border-left: 1px solid var(--border);
-  box-shadow: -8px 0 24px rgb(0 0 0 / 0.25);
+  box-shadow: -8px 0 28px rgb(80 55 30 / 0.16);
 }
 .office .panel-side[hidden] { display: none; }
 .office .panel-side pre.body { max-height: 60vh; }
