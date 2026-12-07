@@ -132,12 +132,14 @@ export const SHIRTS = [
 ];
 
 /**
- * Look of a person. Everything that identifies the persona (shirt, skin, hairstyle) comes from
- * its name and is the same in all its runs; when the persona has several runs, each one differs by
- * accessory and hair colour (by its number `n`). Routines wear a vest over a plain shirt.
+ * Look of a person (member or ad-hoc run). Everything that identifies them (shirt, skin, hairstyle)
+ * comes from their name and stays consistent; when an ad-hoc persona has several concurrent runs,
+ * each differs by accessory and hair colour (by `n`). Task runs wear a vest over a plain shirt,
+ * and team leads carry `lead: true` so the 3D scene marks them clearly.
  */
-export function appearanceOf(run, n = 1, count = 1) {
-  const h = hashOf(run.name);
+export function appearanceOf(entity, n = 1, count = 1) {
+  const name = entity?.name ?? '';
+  const h = hashOf(name);
   const several = count > 1;
   const look = {
     skin: SKIN_TONES[(h >>> 4) % SKIN_TONES.length],
@@ -146,8 +148,9 @@ export function appearanceOf(run, n = 1, count = 1) {
     accessory: several ? ACCESSORIES[(n - 1) % ACCESSORIES.length] : 'none',
     shirt: { ...SHIRTS[h % SHIRTS.length] },
     vest: null,
+    lead: Boolean(entity?.lead),
   };
-  if (run.kind === 'routine') {
+  if (entity?.kind === 'task') {
     look.shirt = { h: 0, s: 0, l: 0.93 };
     look.vest = { ...SHIRTS[h % SHIRTS.length] };
   }
@@ -551,48 +554,9 @@ export function signalsOf(events, now, { noteMs = 20000 } = {}) {
   return signals;
 }
 
-/** What the camera shows at load and while nothing moved it: the busy zones if someone works, else the whole room. */
+/** What the camera shows at load and while nothing moved it: the busy rooms if someone works, else the whole office. */
 export function initialView(workingPeople) {
   return workingPeople > 0 ? 'busy' : 'all';
-}
-
-/** Zone name of a run: a routine's project, else the repository of the run; `workspace` when unknown. */
-export function zoneNameOf(run, routineProject = new Map(), projectNames = new Map()) {
-  const id = run.kind === 'routine' ? (routineProject.get(run.name) ?? run.repo) : run.repo;
-  return projectNameOf(id, projectNames);
-}
-
-/**
- * Which zones the office has: one per project of the routines and per repository in the run history
- * (any status), plus the `sticky` names (zones already built), so the set only grows while the page
- * lives. Sorted alphabetically (by lowercase key) so nothing moves between polls. Over `max`, the
- * zones with someone working are kept first, then the others in alphabetical order.
- * Returns {zones: [{key, name}], hidden}.
- */
-export function planZones({ runs = [], routines = [], sticky = [], max = 12, projectNames = new Map() } = {}) {
-  const routineProject = new Map(routines.map((r) => [r.name, projectNameOf(r.project, projectNames, r.project_name)]));
-  const names = new Map();
-  const working = new Set();
-  const add = (name) => {
-    const label = String(name || 'workspace');
-    const key = label.toLowerCase();
-    if (!names.has(key)) names.set(key, label);
-    return key;
-  };
-  for (const name of sticky) add(name);
-  for (const routine of routines) add(projectNameOf(routine.project, projectNames, routine.project_name));
-  for (const run of runs) {
-    const key = add(zoneNameOf(run, routineProject, projectNames));
-    if (classifyRun(run) === 'working') working.add(key);
-  }
-  const keys = [...names.keys()].sort((a, b) => a.localeCompare(b));
-  let chosen = keys;
-  if (keys.length > max) {
-    chosen = [...keys.filter((k) => working.has(k)), ...keys.filter((k) => !working.has(k))]
-      .slice(0, Math.max(max, 0))
-      .sort((a, b) => a.localeCompare(b));
-  }
-  return { zones: chosen.map((key) => ({ key, name: names.get(key) })), hidden: keys.length - chosen.length };
 }
 
 /** Smallest room: the wall furniture (calendar, whiteboard, cabinet, rack) and the executive office in the back corner need about this width. */
@@ -784,66 +748,53 @@ export function ceoAgentSet(ceos, session) {
   return new Set(ceos.find((c) => c.session === session)?.agentIds ?? []);
 }
 
-// ---- Duties: ongoing goals (GET /api/duties) --------------------------------------------------
+// ---- Tasks (unified one-off & recurring tasks, GET /api/tasks) --------------------------------
 
-export const MAX_DUTY_MARKERS = 8;
+const RECURRING_STATUS_RANK = { waiting: 0, open: 1, in_progress: 1, paused: 2, done: 3, retired: 4 };
 
-const DUTY_STATUS_RANK = { waiting: 0, active: 1, paused: 2, done: 3 };
-
-function isApiEndpointMissing(err) {
-  if (typeof err === 'number') return err === 404 || err === 501;
-  if (!err || typeof err !== 'object') return false;
-  if (Number.isFinite(err.status)) return err.status === 404 || err.status === 501;
-  return typeof err.message === 'string' && /\((404|501)\)|\bnot found\b|\bnot implemented\b/i.test(err.message);
+/** Whether a task row is a recurring task (`recurrence` is set). */
+export function isRecurringTask(task) {
+  return Boolean(task && typeof task === 'object' && task.recurrence);
 }
 
-/** Whether an error from GET /api/duties means the server is an older crewboss without duties (404 / 501). */
-export function isDutiesApiMissing(err) {
-  return isApiEndpointMissing(err);
-}
-
-/** Whether an error from GET /api/dots means the server is an older crewboss without dots (404 / 501). */
-export function isDotsApiMissing(err) {
-  return isApiEndpointMissing(err);
-}
-
-/** Whether a duty is a dot's hidden home conversation duty. */
-export function isHomeDuty(duty) {
-  return Boolean(duty && typeof duty === 'object' && duty.role === 'home');
-}
-
-/** Whether a duty currently has a run in progress. */
-export function isDutyRunning(duty) {
-  if (!duty || typeof duty !== 'object') return false;
-  if (duty.running === true) return true;
-  if (duty.last_run?.status === 'running') return true;
-  return Array.isArray(duty.runs) && duty.runs.some((r) => r?.status === 'running');
+/** Whether a recurring task currently has a run in progress. */
+export function isTaskRunning(task, runs = []) {
+  if (!task || typeof task !== 'object') return false;
+  if (task.running === true) return true;
+  if (task.last_run?.status === 'running') return true;
+  if (Array.isArray(task.runs) && task.runs.some((r) => r?.status === 'running')) return true;
+  if (Array.isArray(runs) && task.id !== undefined && task.id !== null) {
+    return runs.some((r) => classifyRun(r) === 'working' && r.kind === 'task' && r.task_id === task.id);
+  }
+  return false;
 }
 
 /**
- * Display status and badge class for a duty. An active duty with `awaiting_reply` maps to
- * `waiting` ("Waiting for reply"); paused and done keep their own status.
+ * Display status and badge class for a recurring task. An open recurring task with `awaiting_reply`
+ * maps to `waiting` ("Waiting for reply"); paused, done and retired keep their own status.
  */
-export function dutyStatusOf(duty) {
-  if (!duty || typeof duty !== 'object') {
-    return { key: 'active', label: 'Active', badge: 'active', waiting: false };
+export function taskStatusOf(task) {
+  if (!task || typeof task !== 'object') {
+    return { key: 'open', label: 'Active', badge: 'active', waiting: false };
   }
-  if (duty.status === 'done') return { key: 'done', label: 'Done', badge: 'done', waiting: false };
-  if (duty.status === 'paused') return { key: 'paused', label: 'Paused', badge: 'paused', waiting: false };
-  if (duty.awaiting_reply) return { key: 'waiting', label: 'Waiting for reply', badge: 'waiting', waiting: true };
-  if (duty.status === 'active' || !duty.status) {
-    return { key: 'active', label: 'Active', badge: 'active', waiting: false };
+  if (task.status === 'done') return { key: 'done', label: 'Done', badge: 'done', waiting: false };
+  if (task.status === 'retired') return { key: 'retired', label: 'Retired', badge: 'skipped', waiting: false };
+  if (task.status === 'paused') return { key: 'paused', label: 'Paused', badge: 'paused', waiting: false };
+  if (task.awaiting_reply) return { key: 'waiting', label: 'Waiting for reply', badge: 'waiting', waiting: true };
+  if (task.status === 'in_progress') return { key: 'in_progress', label: 'In progress', badge: 'in_progress', waiting: false };
+  if (task.status === 'open' || task.status === 'active' || !task.status) {
+    return { key: 'open', label: 'Active', badge: 'active', waiting: false };
   }
-  return { key: String(duty.status), label: String(duty.status), badge: 'skipped', waiting: false };
+  return { key: String(task.status), label: String(task.status), badge: 'skipped', waiting: false };
 }
 
-/** Last run summary text from a duty (from inline fields or recent runs), or empty string. */
-export function dutyLastRunSummary(duty) {
-  if (!duty || typeof duty !== 'object') return '';
-  if (typeof duty.last_run_summary === 'string' && duty.last_run_summary.trim()) return duty.last_run_summary.trim();
-  if (typeof duty.last_run?.summary === 'string' && duty.last_run.summary.trim()) return duty.last_run.summary.trim();
-  if (Array.isArray(duty.runs)) {
-    for (const r of duty.runs) {
+/** Last run summary text from a task (from inline fields or recent runs), or empty string. */
+export function taskLastRunSummary(task) {
+  if (!task || typeof task !== 'object') return '';
+  if (typeof task.last_run_summary === 'string' && task.last_run_summary.trim()) return task.last_run_summary.trim();
+  if (typeof task.last_run?.summary === 'string' && task.last_run.summary.trim()) return task.last_run.summary.trim();
+  if (Array.isArray(task.runs)) {
+    for (const r of task.runs) {
       if (typeof r?.summary === 'string' && r.summary.trim()) return r.summary.trim();
     }
   }
@@ -851,30 +802,30 @@ export function dutyLastRunSummary(duty) {
 }
 
 /**
- * Sort duties for display: waiting-for-reply first (longest waiting first), then active
- * (soonest next check first), then paused, then done (most recently updated first).
+ * Sort recurring tasks for display: waiting-for-reply first (longest waiting first), then active
+ * (soonest next check first), then paused, done and retired (most recently updated first).
  * Deterministic tie-breaking by id; does not mutate the input array.
  */
-export function sortDuties(duties) {
-  if (!Array.isArray(duties)) return [];
+export function sortRecurringTasks(tasks) {
+  if (!Array.isArray(tasks)) return [];
   const timeOr = (value, fallback) => {
     const t = parseTime(value);
     return Number.isFinite(t) ? t : fallback;
   };
-  return duties
-    .filter((d) => d && typeof d === 'object')
+  return tasks
+    .filter((t) => t && typeof t === 'object')
     .slice()
     .sort((a, b) => {
-      const sa = dutyStatusOf(a).key;
-      const sb = dutyStatusOf(b).key;
-      const ra = DUTY_STATUS_RANK[sa] ?? 4;
-      const rb = DUTY_STATUS_RANK[sb] ?? 4;
+      const sa = taskStatusOf(a).key;
+      const sb = taskStatusOf(b).key;
+      const ra = RECURRING_STATUS_RANK[sa] ?? 5;
+      const rb = RECURRING_STATUS_RANK[sb] ?? 5;
       if (ra !== rb) return ra - rb;
       if (sa === 'waiting') {
         const diff = timeOr(a.updated_at ?? a.created_at, Infinity) - timeOr(b.updated_at ?? b.created_at, Infinity);
         if (diff) return diff;
-      } else if (sa === 'active') {
-        const diff = timeOr(a.next_check_at, Infinity) - timeOr(b.next_check_at, Infinity);
+      } else if (sa === 'open' || sa === 'in_progress') {
+        const diff = timeOr(a.next_check_at ?? a.next_run, Infinity) - timeOr(b.next_check_at ?? b.next_run, Infinity);
         if (diff) return diff;
         const created = timeOr(a.created_at, Infinity) - timeOr(b.created_at, Infinity);
         if (created) return created;
@@ -904,19 +855,31 @@ export function formatRelativeNext(value, now = Date.now()) {
   return `in ${days} d`;
 }
 
-/** Human-readable next check text for a duty, accounting for running, waiting, paused and done states. */
-export function formatDutyNextCheck(duty, now = Date.now()) {
-  if (!duty || typeof duty !== 'object') return '—';
-  if (isDutyRunning(duty)) return 'running now';
-  const status = dutyStatusOf(duty);
+/** Human-readable next check text for a recurring task. */
+export function formatTaskNextCheck(task, now = Date.now(), runs = []) {
+  if (!task || typeof task !== 'object') return '—';
+  if (isTaskRunning(task, runs)) return 'running now';
+  const status = taskStatusOf(task);
   if (status.waiting) return 'waiting for reply';
   if (status.key === 'paused') return 'paused';
   if (status.key === 'done') return 'done';
-  return formatRelativeNext(duty.next_check_at, now);
+  if (status.key === 'retired') return 'retired';
+  return formatRelativeNext(task.next_check_at ?? task.next_run, now);
 }
 
-/** Order duty conversation messages oldest -> newest (by timestamp, ties by id). */
-export function orderDutyMessages(messages) {
+/** Human-readable recurrence cadence for a recurring task. */
+export function formatTaskCadence(task) {
+  if (!task || typeof task !== 'object') return '';
+  if (task.schedule) return String(task.schedule);
+  if (task.every_minutes) return `every ${task.every_minutes} min`;
+  if (task.recurrence === 'adaptive' || task.recurrence) return 'adaptive';
+  return '';
+}
+
+// ---- Conversations (teams, members, recurring tasks) ------------------------------------------
+
+/** Order conversation messages oldest -> newest (by timestamp, ties by id). */
+export function orderMessages(messages) {
   if (!Array.isArray(messages)) return [];
   return messages
     .filter((m) => m && typeof m === 'object')
@@ -930,183 +893,31 @@ export function orderDutyMessages(messages) {
 }
 
 /**
- * Presentation metadata for a duty message: role ('user'|'duty'), sender label, kind marker
- * for question/error, badge class and item CSS class.
+ * Presentation metadata for a team/member/task conversation message: role ('user'|'agent'),
+ * sender label, kind marker for question/error, badge class and item CSS class.
  */
-export function dutyMessageMeta(message) {
-  const role = message?.direction === 'in' ? 'user' : 'duty';
-  const senderLabel = role === 'user' ? 'You' : 'Duty';
+export function conversationMessageMeta(message, fallbackSender = 'Team') {
+  const role = message?.direction === 'in' ? 'user' : 'agent';
+  const author = typeof message?.author === 'string' ? message.author.trim() : '';
+  const senderLabel = role === 'user'
+    ? (author && author.toLowerCase() !== 'user' && author.toLowerCase() !== 'web' ? author : 'You')
+    : (author || String(fallbackSender || '').trim() || 'Team');
   const rawKind = message?.kind;
   const kind = rawKind === 'question' || rawKind === 'error' ? rawKind : 'message';
   const kindLabel = kind === 'question' ? 'Question' : kind === 'error' ? 'Error' : null;
   const kindMarker = kind === 'question' ? '?' : kind === 'error' ? '!' : '';
   const badgeClass = kind === 'question' ? 'badge question' : kind === 'error' ? 'badge error' : '';
-  const itemClass = `duty-msg ${role}${kind !== 'message' ? ` kind-${kind}` : ''}`;
+  const roleClass = role === 'agent' ? 'from-agent' : 'user';
+  const itemClass = `conv-msg ${roleClass}${kind !== 'message' ? ` kind-${kind}` : ''}`;
   return { role, senderLabel, kind, kindLabel, kindMarker, badgeClass, itemClass };
 }
 
 /**
- * Active duties shown as markers on the office's duties console: waiting-for-reply first,
- * then running/active, capped at `max`. Paused and done duties stay in the panel only.
- */
-export function selectSceneDuties(duties, { max = MAX_DUTY_MARKERS } = {}) {
-  const active = sortDuties(duties).filter((d) => {
-    if (isHomeDuty(d)) return false;
-    const k = dutyStatusOf(d).key;
-    return k === 'waiting' || k === 'active';
-  });
-  const cap = Math.max(0, max);
-  const items = active.slice(0, cap).map((duty) => {
-    const status = dutyStatusOf(duty);
-    const running = isDutyRunning(duty);
-    const tone = status.waiting ? 'waiting' : running ? 'running' : 'active';
-    return {
-      id: duty.id,
-      title: String(duty.title || duty.goal || duty.id || 'Duty'),
-      status,
-      running,
-      pulsing: status.waiting || running,
-      tone,
-      duty,
-    };
-  });
-  return { items, hidden: Math.max(0, active.length - items.length) };
-}
-
-// ---- Dots: personal assistants (GET /api/dots) ------------------------------------------------
-
-/** HUD button label for dots: the dot's name when there is one dot, "Dots" when several (or none). */
-export function dotHudLabel(dots) {
-  const valid = Array.isArray(dots) ? dots.filter((d) => d && typeof d === 'object') : [];
-  if (valid.length === 1) {
-    const name = typeof valid[0].name === 'string' ? valid[0].name.trim() : '';
-    if (name) return name;
-  }
-  return 'Dots';
-}
-
-/**
- * Group duties by owning dot: [{dotId, name, duties}].
- * Excludes hidden home duties (`role === 'home'`). Known dots keep their list order, unknown
- * dot IDs follow alphabetically, and unowned duties sit last under "No dot". Within each group,
- * duties are sorted with `sortDuties`. Empty groups are omitted.
- */
-export function groupDutiesByDot(duties, dots = []) {
-  const visible = (Array.isArray(duties) ? duties : []).filter((d) => d && typeof d === 'object' && !isHomeDuty(d));
-  const dotOrder = new Map();
-  const dotNames = new Map();
-  if (Array.isArray(dots)) {
-    dots.forEach((dot, idx) => {
-      if (!dot || typeof dot !== 'object' || dot.id === undefined || dot.id === null) return;
-      const id = String(dot.id);
-      if (!dotOrder.has(id)) {
-        dotOrder.set(id, idx);
-        dotNames.set(id, String(dot.name || '').trim() || `Dot ${id}`);
-      }
-    });
-  }
-  const buckets = new Map();
-  const unowned = [];
-  for (const d of visible) {
-    const rawId = d.dot_id !== undefined && d.dot_id !== null ? String(d.dot_id).trim() : '';
-    if (!rawId) {
-      unowned.push(d);
-    } else {
-      if (!buckets.has(rawId)) buckets.set(rawId, []);
-      buckets.get(rawId).push(d);
-    }
-  }
-  const groups = [];
-  const knownIds = [...buckets.keys()].filter((id) => dotOrder.has(id)).sort((a, b) => dotOrder.get(a) - dotOrder.get(b));
-  const unknownIds = [...buckets.keys()].filter((id) => !dotOrder.has(id)).sort((a, b) => {
-    const na = String(buckets.get(a)[0]?.dot_name || `Dot ${a}`);
-    const nb = String(buckets.get(b)[0]?.dot_name || `Dot ${b}`);
-    return na.localeCompare(nb) || a.localeCompare(b);
-  });
-  for (const id of [...knownIds, ...unknownIds]) {
-    const list = buckets.get(id);
-    const name = dotNames.get(id) ?? (String(list[0]?.dot_name || '').trim() || `Dot ${id}`);
-    groups.push({ dotId: id, name, duties: sortDuties(list) });
-  }
-  if (unowned.length) {
-    groups.push({ dotId: null, name: 'No dot', duties: sortDuties(unowned) });
-  }
-  return groups;
-}
-
-/**
- * Split a dot's responsibilities into its activity-view sections:
- * - `needsYou`: active responsibilities waiting for reply
- * - `inProgress`: responsibilities currently running, plus the dot's own turn when running
- * - `keepingAnEye`: active responsibilities neither running nor waiting for reply
- * - `inactive`: paused or done responsibilities
- * Hidden home duties (`role === 'home'`) are ignored in `responsibilities`.
- */
-export function splitDotResponsibilities(responsibilities, { homeDuty = null, homeRunning = false, dotName = 'Dot' } = {}) {
-  const list = (Array.isArray(responsibilities) ? responsibilities : []).filter((d) => d && typeof d === 'object' && !isHomeDuty(d));
-  const needsYou = [];
-  const runningDuties = [];
-  const keepingAnEye = [];
-  const inactive = [];
-
-  for (const d of list) {
-    const status = dutyStatusOf(d);
-    if (status.key === 'paused' || status.key === 'done') {
-      inactive.push(d);
-    } else if (isDutyRunning(d)) {
-      runningDuties.push(d);
-    } else if (status.waiting) {
-      needsYou.push(d);
-    } else {
-      keepingAnEye.push(d);
-    }
-  }
-
-  const ownTurnRunning = Boolean(homeRunning) || isDutyRunning(homeDuty);
-  const inProgress = [];
-  if (ownTurnRunning) {
-    const label = String(dotName || '').trim() || 'Dot';
-    inProgress.push({
-      isDotTurn: true,
-      id: homeDuty?.id ?? 'dot-turn',
-      title: `${label} (answering)`,
-      status: 'active',
-      running: true,
-    });
-  }
-  inProgress.push(...sortDuties(runningDuties));
-
-  return {
-    keepingAnEye: sortDuties(keepingAnEye),
-    inProgress,
-    needsYou: sortDuties(needsYou),
-    inactive: sortDuties(inactive),
-  };
-}
-
-/**
- * Presentation metadata for a dot conversation message: role ('user'|'dot'), sender label,
- * kind marker for question/error, badge class and item CSS class.
- */
-export function dotMessageMeta(message, dotName = 'Dot') {
-  const role = message?.direction === 'in' ? 'user' : 'dot';
-  const senderLabel = role === 'user' ? 'You' : (String(dotName || '').trim() || 'Dot');
-  const rawKind = message?.kind;
-  const kind = rawKind === 'question' || rawKind === 'error' ? rawKind : 'message';
-  const kindLabel = kind === 'question' ? 'Question' : kind === 'error' ? 'Error' : null;
-  const kindMarker = kind === 'question' ? '?' : kind === 'error' ? '!' : '';
-  const badgeClass = kind === 'question' ? 'badge question' : kind === 'error' ? 'badge error' : '';
-  const roleClass = role === 'dot' ? 'from-dot' : role;
-  const itemClass = `duty-msg ${roleClass}${kind !== 'message' ? ` kind-${kind}` : ''}`;
-  return { role, senderLabel, kind, kindLabel, kindMarker, badgeClass, itemClass };
-}
-
-/**
- * Whether a dot is still "thinking…" after a user message was sent.
+ * Whether a team or member is still "thinking…" after a user message was sent.
  * Stays true until an outgoing (`direction === 'out'`) message arrives that is newer than
  * `pending` (by numeric `id > pending.afterId`, or by timestamp `at > pending.sentAt`).
  */
-export function isDotThinking(messages, pending) {
+export function isTeamThinking(messages, pending) {
   if (!pending || typeof pending !== 'object') return false;
   const hasAfterId = pending.afterId !== null && pending.afterId !== undefined && Number.isFinite(Number(pending.afterId));
   const afterId = hasAfterId ? Number(pending.afterId) : null;
@@ -1129,84 +940,473 @@ export function isDotThinking(messages, pending) {
   return true;
 }
 
-/**
- * Scene marker state for dots: a single marker in the office that pulses while any dot is
- * answering or any of its responsibilities is running or waiting for reply.
- */
-export function dotPulseState(dots, { duties = [], homeDuties = new Map() } = {}) {
-  const validDots = Array.isArray(dots) ? dots.filter((d) => d && typeof d === 'object') : [];
-  if (!validDots.length) {
-    return {
-      visible: false,
-      pulsing: false,
-      tone: 'idle',
-      answering: false,
-      runningCount: 0,
-      waitingCount: 0,
-      activeCount: 0,
-      label: 'Dots',
-      subtitle: '',
-      targetDotId: null,
-    };
+// ---- Teams, metrics, members and office rooms (crewboss 0.4) ----------------------------------
+
+function cleanSingleLine(value) {
+  if (value === null || value === undefined) return '';
+  return String(value).replace(/\s+/g, ' ').trim();
+}
+
+/** Extract a team's headline metric from its `metric` field or its metric watch (`watch.metric === 1|true`). */
+export function teamMetricOf(team) {
+  if (!team || typeof team !== 'object') return null;
+  const watch = Array.isArray(team.watches)
+    ? team.watches.find((w) => w && typeof w === 'object' && Boolean(w.metric))
+    : null;
+  const src = watch ?? (team.metric && typeof team.metric === 'object' ? team.metric : null);
+  if (!src) return null;
+  const latest = cleanSingleLine(src.last_output ?? src.latest);
+  const previous = cleanSingleLine(src.previous_output ?? src.previous);
+  return {
+    id: src.id ?? null,
+    name: cleanSingleLine(src.name) || 'Metric',
+    latest,
+    previous,
+    status: src.status ?? 'active',
+    lastChangeAt: src.last_change_at ?? null,
+    lastError: src.last_error ?? null,
+  };
+}
+
+/** Format a team metric as a single readable line comparing latest vs previous. */
+export function formatTeamMetric(metric) {
+  if (!metric || typeof metric !== 'object') return '';
+  const name = cleanSingleLine(metric.name) || 'Metric';
+  const latest = cleanSingleLine(metric.latest);
+  const previous = cleanSingleLine(metric.previous);
+  if (latest && previous) return `${name}: ${latest} (prev ${previous})`;
+  if (latest) return `${name}: ${latest}`;
+  if (previous) return `${name}: — (prev ${previous})`;
+  return `${name}: —`;
+}
+
+/** HUD button label for teams: the team's name when there is one team, "Teams" when several (or none). */
+export function teamHudLabel(teams) {
+  const valid = Array.isArray(teams) ? teams.filter((t) => t && typeof t === 'object') : [];
+  if (valid.length === 1) {
+    const name = typeof valid[0].name === 'string' ? valid[0].name.trim() : '';
+    if (name) return name;
   }
+  return 'Teams';
+}
 
-  const allDuties = Array.isArray(duties) ? duties.filter((d) => d && typeof d === 'object') : [];
-  let answering = false;
-  let runningCount = 0;
-  let waitingCount = 0;
-  let activeCount = 0;
+/** Running non-dry runs belonging to `memberId` (`kind` in task|member|team|agent), oldest start first. */
+export function memberRunsFor(memberId, runs = []) {
+  if (memberId === null || memberId === undefined) return [];
+  const key = String(memberId);
+  return (Array.isArray(runs) ? runs : [])
+    .filter((r) => classifyRun(r) === 'working' && r.member_id !== null && r.member_id !== undefined && String(r.member_id) === key)
+    .sort(byStart);
+}
 
-  for (const dot of validDots) {
-    const homeFromMap = homeDuties instanceof Map
-      ? (homeDuties.get(dot.id) ?? (dot.home_duty_id ? homeDuties.get(dot.home_duty_id) : null))
+/** Concise description of a running run for member tooltips, bubbles, and panels. */
+export function describeRunWork(run, { recurringTasks = [] } = {}) {
+  if (!run || typeof run !== 'object') return '';
+  if (run.kind === 'task') {
+    const match = run.task_id && Array.isArray(recurringTasks)
+      ? recurringTasks.find((t) => t && t.id === run.task_id)
       : null;
-    const homeFromDuties = dot.home_duty_id ? allDuties.find((d) => d.id === dot.home_duty_id) : null;
-    if (dot.home_running === true || isDutyRunning(dot.home_duty) || isDutyRunning(homeFromMap) || isDutyRunning(homeFromDuties)) {
-      answering = true;
+    return cleanSingleLine(match?.title || run.name || 'Recurring task');
+  }
+  if (run.kind === 'team') return cleanSingleLine(run.task) || 'Team round';
+  if (run.kind === 'member') return cleanSingleLine(run.task) || 'Member shift';
+  if (run.kind === 'agent') return cleanSingleLine(run.task || run.name) || 'Agent run';
+  return cleanSingleLine(run.name || run.kind);
+}
+
+/** Latest finished run for a member (preferring `member.last_run`, falling back to `member.runs` or `runs`). */
+export function memberLastRun(member, runs = []) {
+  if (!member || typeof member !== 'object') return null;
+  if (member.last_run && typeof member.last_run === 'object') return member.last_run;
+  if (Array.isArray(member.runs)) {
+    const finished = member.runs.find((r) => r && r.ended_at);
+    if (finished) return finished;
+  }
+  if (Array.isArray(runs) && member.id !== undefined && member.id !== null) {
+    const key = String(member.id);
+    const finished = runs
+      .filter((r) => r && r.member_id !== null && r.member_id !== undefined && String(r.member_id) === key && r.ended_at)
+      .sort((a, b) => parseTime(b.ended_at) - parseTime(a.ended_at) || Number(b.id) - Number(a.id));
+    if (finished.length) return finished[0];
+  }
+  return null;
+}
+
+/** Summary text of a member's last finished run, or empty string. */
+export function memberLastRunSummary(member, runs = []) {
+  const last = memberLastRun(member, runs);
+  if (typeof last?.summary === 'string' && last.summary.trim()) return last.summary.trim();
+  return '';
+}
+
+/**
+ * Map a crewboss 0.4 member + live runs/tasks/signals into its office character state:
+ * - `state`: 'working' when the member has any running run (`task|member|team|agent` with its `member_id`),
+ *   'resting' otherwise.
+ * - `lead`: whether this member leads its team.
+ * - `paused`: whether the member or its team is paused.
+ * - `currentWork`, `lastRun`, `lastRunSummary`, `openTasksCount`, `recurringTasksCount`, `waitingCount`, `signal`, `idle`.
+ */
+export function buildMemberState(member, {
+  runs = [], recurringTasks = [], oneOffTasks = [], signals = new Map(), teamPaused = false,
+} = {}) {
+  const id = member?.id ?? '';
+  const activeRuns = memberRunsFor(id, runs);
+  const activeRun = activeRuns[0] ?? null;
+  const paused = Boolean(member?.paused_at || teamPaused);
+  const state = activeRun ? 'working' : 'resting';
+  const currentWork = activeRun ? describeRunWork(activeRun, { recurringTasks }) : '';
+  const openTasks = Array.isArray(member?.open_tasks)
+    ? member.open_tasks.filter((t) => t && t.status !== 'done' && t.status !== 'retired')
+    : (Array.isArray(oneOffTasks) ? oneOffTasks : []).filter((t) => t && !isRecurringTask(t)
+      && t.member_id !== null && t.member_id !== undefined && String(t.member_id) === String(id)
+      && t.status !== 'done' && t.status !== 'retired');
+  const memberRecurring = (Array.isArray(recurringTasks) ? recurringTasks : []).filter((t) => t && isRecurringTask(t)
+    && t.member_id !== null && t.member_id !== undefined && String(t.member_id) === String(id)
+    && t.status !== 'done' && t.status !== 'retired');
+  const waitingCount = memberRecurring.filter((t) => taskStatusOf(t).waiting).length;
+  const lastRun = memberLastRun(member, runs);
+  const lastRunSummary = typeof lastRun?.summary === 'string' ? lastRun.summary.trim() : '';
+  let signal = null;
+  if (signals instanceof Map) {
+    for (const r of activeRuns) {
+      const s = signals.get(r.id);
+      if (s && (!signal || signalPriority(s) > signalPriority(signal))) signal = s;
     }
+  }
+  const idle = !activeRun && !paused && openTasks.length === 0 && memberRecurring.length === 0;
+  return {
+    id,
+    name: String(member?.name || id || 'Member'),
+    role: cleanSingleLine(member?.role) || '',
+    teamId: member?.team_id ?? null,
+    teamName: cleanSingleLine(member?.team_name),
+    lead: Boolean(member?.lead),
+    paused,
+    state,
+    activeRun,
+    activeRuns,
+    currentWork,
+    lastRun,
+    lastRunSummary,
+    openTasksCount: openTasks.length,
+    recurringTasksCount: memberRecurring.length,
+    waitingCount,
+    signal,
+    idle,
+    member,
+  };
+}
 
-    const resps = Array.isArray(dot.responsibilities)
-      ? dot.responsibilities.filter((r) => r && typeof r === 'object' && !isHomeDuty(r))
-      : allDuties.filter((d) => d.dot_id === dot.id && !isHomeDuty(d));
+/** Rest-area slots inside a team room: up to 8 resting characters (sofa seats, armchairs, coffee table spots). */
+export const MAX_REST_SLOTS = 8;
+const REST_SLOTS = [
+  { x: -2.0, z: -0.55, rotY: Math.PI, pose: 'seated' },
+  { x: -1.0, z: -0.55, rotY: Math.PI, pose: 'seated' },
+  { x: 0.0, z: -0.55, rotY: Math.PI, pose: 'seated' },
+  { x: 2.35, z: 0.15, rotY: Math.PI * 0.55, pose: 'seated' },
+  { x: -3.25, z: 0.25, rotY: -Math.PI * 0.55, pose: 'seated' },
+  { x: 1.5, z: 0.85, rotY: 0.35, pose: 'standing' },
+  { x: -1.8, z: 0.9, rotY: -0.35, pose: 'standing' },
+  { x: 3.3, z: -0.55, rotY: Math.PI * 0.75, pose: 'standing' },
+];
 
-    for (const r of resps) {
-      const status = dutyStatusOf(r);
-      if (status.key === 'paused' || status.key === 'done') continue;
-      activeCount += 1;
-      if (isDutyRunning(r)) runningCount += 1;
-      if (status.waiting) waitingCount += 1;
+/** Local position, facing angle and pose ('seated'|'standing') for resting slot `index` inside a room's rest area. */
+export function restSlotPlacement(index) {
+  const slot = REST_SLOTS[Math.min(Math.max(Math.floor(index) || 0, 0), REST_SLOTS.length - 1)];
+  return { ...slot };
+}
+
+/**
+ * Plan the 3D office rooms from crewboss 0.4 API state:
+ * - One room per team, labelled with team name, goal, and metric (latest vs previous); paused teams flagged.
+ * - Each team member becomes a character inside its team's room (`working` or `resting`), lead first.
+ * - Unassigned members or ad-hoc running runs without a `member_id` appear in an independent `Workspace` area
+ *   (only included when needed).
+ * - Rooms stay stably ordered by lowercase name (ties by id), with `Workspace` last. Over `max`, rooms with
+ *   working members win, then active teams, then paused teams.
+ * Returns `{ rooms, hidden }`.
+ */
+export function planTeamRooms({
+  teams = [], members = [], runs = [], recurringTasks = [], oneOffTasks = [], signals = new Map(), max = 12,
+} = {}) {
+  const validTeams = (Array.isArray(teams) ? teams : []).filter((t) => t && typeof t === 'object' && t.id !== undefined && t.id !== null);
+  const validRuns = Array.isArray(runs) ? runs : [];
+  const validOneOff = (Array.isArray(oneOffTasks) ? oneOffTasks : []).filter((t) => t && typeof t === 'object' && !isRecurringTask(t));
+
+  // Merge recurring tasks from top-level list and team views, deduplicated by id.
+  const recurringById = new Map();
+  for (const t of Array.isArray(recurringTasks) ? recurringTasks : []) {
+    if (t && typeof t === 'object' && t.id !== undefined && t.id !== null) recurringById.set(String(t.id), t);
+  }
+  for (const team of validTeams) {
+    for (const t of Array.isArray(team.tasks) ? team.tasks : []) {
+      if (t && typeof t === 'object' && t.id !== undefined && t.id !== null) {
+        recurringById.set(String(t.id), { ...recurringById.get(String(t.id)), ...t });
+      }
+    }
+  }
+  const allRecurring = [...recurringById.values()];
+
+  // Merge members from /api/members and team views (preserving `last_run` from team views).
+  const membersById = new Map();
+  for (const m of Array.isArray(members) ? members : []) {
+    if (m && typeof m === 'object' && m.id !== undefined && m.id !== null) {
+      membersById.set(String(m.id), m);
+    }
+  }
+  for (const team of validTeams) {
+    for (const m of Array.isArray(team.members) ? team.members : []) {
+      if (m && typeof m === 'object' && m.id !== undefined && m.id !== null) {
+        const prev = membersById.get(String(m.id));
+        membersById.set(String(m.id), { ...prev, ...m, team_id: m.team_id ?? team.id, team_name: m.team_name ?? team.name });
+      }
+    }
+  }
+  const allMembers = [...membersById.values()];
+  const knownMemberIds = new Set(allMembers.map((m) => String(m.id)));
+
+  const sortMemberStates = (list) => list.slice().sort((a, b) => (b.lead - a.lead)
+    || a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+    || String(a.id).localeCompare(String(b.id)));
+
+  const teamRooms = [];
+  const teamIds = new Set();
+  for (const team of validTeams) {
+    const tid = String(team.id);
+    if (teamIds.has(tid)) continue;
+    teamIds.add(tid);
+    const paused = Boolean(team.paused_at);
+    const rawMembers = allMembers.filter((m) => m.team_id !== null && m.team_id !== undefined && String(m.team_id) === tid);
+    const memberStates = sortMemberStates(rawMembers.map((m) => buildMemberState(m, {
+      runs: validRuns,
+      recurringTasks: allRecurring,
+      oneOffTasks: validOneOff,
+      signals,
+      teamPaused: paused,
+    })));
+    const memberIdSet = new Set(memberStates.map((m) => String(m.id)));
+    const teamRecurring = allRecurring.filter((t) => (t.team_id !== null && t.team_id !== undefined && String(t.team_id) === tid)
+      || (t.member_id !== null && t.member_id !== undefined && memberIdSet.has(String(t.member_id))));
+    const openTasksCount = memberStates.reduce((acc, m) => acc + m.openTasksCount, 0);
+    const waitingCount = teamRecurring.filter((t) => taskStatusOf(t).waiting).length;
+    const pendingProposalsCount = Array.isArray(team.proposals)
+      ? team.proposals.filter((p) => p && (!p.status || p.status === 'pending')).length
+      : 0;
+    const metric = teamMetricOf(team);
+    const adHocRuns = validRuns.filter((r) => classifyRun(r) === 'working'
+      && r.team_id !== null && r.team_id !== undefined && String(r.team_id) === tid
+      && (!r.member_id || !knownMemberIds.has(String(r.member_id))));
+    const adHocPeople = selectPeople(adHocRuns);
+    const workingMembers = memberStates.filter((m) => m.state === 'working');
+    const restingMembers = memberStates.filter((m) => m.state === 'resting');
+    const idleMembers = Array.isArray(team.idle_members)
+      ? team.idle_members
+      : memberStates.filter((m) => m.idle);
+    teamRooms.push({
+      key: `team:${tid}`,
+      id: team.id,
+      isTeam: true,
+      name: String(team.name || tid),
+      goal: cleanSingleLine(team.goal),
+      paused,
+      lead: team.lead ?? memberStates.find((m) => m.lead)?.member ?? null,
+      metric,
+      metricText: formatTeamMetric(metric),
+      members: memberStates,
+      workingMembers,
+      restingMembers,
+      idleMembers,
+      adHocPeople,
+      workingCount: workingMembers.length + adHocPeople.length,
+      openTasksCount,
+      waitingCount,
+      pendingProposalsCount,
+      team,
+    });
+  }
+
+  teamRooms.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+    || String(a.id).localeCompare(String(b.id)));
+
+  // Independent room for members without a team or ad-hoc running runs without a known member/team.
+  const unassignedRaw = allMembers.filter((m) => m.team_id === null || m.team_id === undefined || !teamIds.has(String(m.team_id)));
+  const unassignedMembers = sortMemberStates(unassignedRaw.map((m) => buildMemberState(m, {
+    runs: validRuns,
+    recurringTasks: allRecurring,
+    oneOffTasks: validOneOff,
+    signals,
+    teamPaused: false,
+  })));
+  const independentAdHocRuns = validRuns.filter((r) => classifyRun(r) === 'working'
+    && (!r.member_id || !knownMemberIds.has(String(r.member_id)))
+    && (!r.team_id || !teamIds.has(String(r.team_id))));
+  const independentAdHoc = selectPeople(independentAdHocRuns);
+  if (unassignedMembers.length || independentAdHoc.length) {
+    const workingMembers = unassignedMembers.filter((m) => m.state === 'working');
+    const restingMembers = unassignedMembers.filter((m) => m.state === 'resting');
+    teamRooms.push({
+      key: 'workspace',
+      id: null,
+      isTeam: false,
+      name: 'Workspace',
+      goal: unassignedMembers.length ? 'Independent members & ad-hoc runs' : 'Ad-hoc agent runs',
+      paused: false,
+      lead: null,
+      metric: null,
+      metricText: '',
+      members: unassignedMembers,
+      workingMembers,
+      restingMembers,
+      idleMembers: unassignedMembers.filter((m) => m.idle),
+      adHocPeople: independentAdHoc,
+      workingCount: workingMembers.length + independentAdHoc.length,
+      openTasksCount: unassignedMembers.reduce((acc, m) => acc + m.openTasksCount, 0),
+      waitingCount: unassignedMembers.reduce((acc, m) => acc + m.waitingCount, 0),
+      pendingProposalsCount: 0,
+      team: null,
+    });
+  }
+
+  const cap = Math.max(0, max);
+  if (teamRooms.length <= cap) {
+    return { rooms: teamRooms, hidden: 0 };
+  }
+  const ranked = [
+    ...teamRooms.filter((r) => r.workingCount > 0),
+    ...teamRooms.filter((r) => r.workingCount === 0 && !r.paused),
+    ...teamRooms.filter((r) => r.workingCount === 0 && r.paused),
+  ];
+  const keptSet = new Set(ranked.slice(0, cap).map((r) => r.key));
+  return {
+    rooms: teamRooms.filter((r) => keptSet.has(r.key)),
+    hidden: teamRooms.length - keptSet.size,
+  };
+}
+
+/**
+ * Group recurring tasks by team: `[{ teamId, name, tasks }]`.
+ * Known teams keep their list order, unknown teams follow alphabetically, and unassigned tasks
+ * sit last under "No team". Within each group, tasks are sorted with `sortRecurringTasks`.
+ */
+export function groupRecurringTasksByTeam(tasks, teams = []) {
+  const list = (Array.isArray(tasks) ? tasks : []).filter((t) => t && typeof t === 'object');
+  const teamOrder = new Map();
+  const teamNames = new Map();
+  if (Array.isArray(teams)) {
+    teams.forEach((team, idx) => {
+      if (!team || typeof team !== 'object' || team.id === undefined || team.id === null) return;
+      const id = String(team.id);
+      if (!teamOrder.has(id)) {
+        teamOrder.set(id, idx);
+        teamNames.set(id, String(team.name || '').trim() || `Team ${id}`);
+      }
+    });
+  }
+  const buckets = new Map();
+  const unowned = [];
+  for (const t of list) {
+    const rawId = t.team_id !== undefined && t.team_id !== null ? String(t.team_id).trim() : '';
+    if (!rawId) {
+      unowned.push(t);
+    } else {
+      if (!buckets.has(rawId)) buckets.set(rawId, []);
+      buckets.get(rawId).push(t);
+    }
+  }
+  const groups = [];
+  const knownIds = [...buckets.keys()].filter((id) => teamOrder.has(id)).sort((a, b) => teamOrder.get(a) - teamOrder.get(b));
+  const unknownIds = [...buckets.keys()].filter((id) => !teamOrder.has(id)).sort((a, b) => {
+    const na = String(buckets.get(a)[0]?.team_name || `Team ${a}`);
+    const nb = String(buckets.get(b)[0]?.team_name || `Team ${b}`);
+    return na.localeCompare(nb) || a.localeCompare(b);
+  });
+  for (const id of [...knownIds, ...unknownIds]) {
+    const bucket = buckets.get(id);
+    const name = teamNames.get(id) ?? (String(bucket[0]?.team_name || '').trim() || `Team ${id}`);
+    groups.push({ teamId: id, name, tasks: sortRecurringTasks(bucket) });
+  }
+  if (unowned.length) {
+    groups.push({ teamId: null, name: 'No team', tasks: sortRecurringTasks(unowned) });
+  }
+  return groups;
+}
+
+/**
+ * Split a team's live activity into sections for the Team Activity View:
+ * - `needsYou`: recurring tasks awaiting reply
+ * - `proposals`: pending role improvement proposals
+ * - `inProgress`: running runs belonging to this team or its members (`team`, `member`, `task`, `agent`)
+ * - `keepingAnEye`: active recurring tasks neither running nor waiting for reply
+ * - `inactive`: paused, done, or retired recurring tasks
+ * - `idleMembers`: non-paused team members with no running run and no open tasks
+ */
+export function splitTeamActivity(team, { runs = [], oneOffTasks = [] } = {}) {
+  const validRuns = Array.isArray(runs) ? runs : [];
+  const teamId = team?.id !== undefined && team?.id !== null ? String(team.id) : null;
+  const members = Array.isArray(team?.members) ? team.members : [];
+  const memberIds = new Set(members.map((m) => String(m.id)));
+  const teamTasks = (Array.isArray(team?.tasks) ? team.tasks : []).filter((t) => t && typeof t === 'object');
+
+  const needsYou = [];
+  const runningTaskIds = new Set();
+  const keepingAnEye = [];
+  const inactive = [];
+
+  for (const t of teamTasks) {
+    const status = taskStatusOf(t);
+    if (status.key === 'paused' || status.key === 'done' || status.key === 'retired') {
+      inactive.push(t);
+    } else if (isTaskRunning(t, validRuns)) {
+      runningTaskIds.add(String(t.id));
+    } else if (status.waiting) {
+      needsYou.push(t);
+    } else {
+      keepingAnEye.push(t);
     }
   }
 
-  const pulsing = answering || runningCount > 0 || waitingCount > 0;
-  const tone = waitingCount > 0
-    ? 'waiting'
-    : (answering || runningCount > 0)
-      ? 'running'
-      : activeCount > 0
-        ? 'active'
-        : 'idle';
+  const runningRuns = validRuns
+    .filter((r) => classifyRun(r) === 'working' && (
+      (teamId !== null && r.team_id !== null && r.team_id !== undefined && String(r.team_id) === teamId)
+      || (r.member_id !== null && r.member_id !== undefined && memberIds.has(String(r.member_id)))
+      || (r.kind === 'task' && r.task_id !== null && r.task_id !== undefined && runningTaskIds.has(String(r.task_id)))
+    ))
+    .sort(byStart);
 
-  const subtitle = waitingCount > 0
-    ? `${waitingCount} needs you`
-    : answering
-      ? 'answering…'
-      : runningCount > 0
-        ? `${runningCount} in progress`
-        : activeCount > 0
-          ? `${activeCount} active`
-          : 'ready';
+  const coveredTaskIds = new Set(runningRuns.filter((r) => r.kind === 'task' && r.task_id).map((r) => String(r.task_id)));
+  const inProgress = [
+    ...runningRuns.map((run) => ({
+      isRun: true,
+      id: run.id,
+      kind: run.kind,
+      title: describeRunWork(run, { recurringTasks: teamTasks }),
+      memberId: run.member_id ?? null,
+      taskId: run.task_id ?? null,
+      run,
+    })),
+    ...sortRecurringTasks(teamTasks.filter((t) => runningTaskIds.has(String(t.id)) && !coveredTaskIds.has(String(t.id)))),
+  ];
+
+  const proposals = (Array.isArray(team?.proposals) ? team.proposals : [])
+    .filter((p) => p && typeof p === 'object' && (!p.status || p.status === 'pending'));
+
+  const memberStates = members.map((m) => buildMemberState(m, {
+    runs: validRuns,
+    recurringTasks: teamTasks,
+    oneOffTasks,
+    teamPaused: Boolean(team?.paused_at),
+  }));
+  const idleMembers = Array.isArray(team?.idle_members)
+    ? team.idle_members
+    : memberStates.filter((m) => m.idle);
 
   return {
-    visible: true,
-    pulsing,
-    tone,
-    answering,
-    runningCount,
-    waitingCount,
-    activeCount,
-    label: dotHudLabel(validDots),
-    subtitle,
-    targetDotId: validDots.length === 1 ? validDots[0].id : null,
+    needsYou: sortRecurringTasks(needsYou),
+    proposals,
+    inProgress,
+    keepingAnEye: sortRecurringTasks(keepingAnEye),
+    inactive: sortRecurringTasks(inactive),
+    idleMembers,
   };
 }

@@ -1,20 +1,23 @@
 /**
- * The office: crewboss's home page, a 3D view of its live state built with vendored Three.js r160.
- * One zone per project or repository, with as many desks as people
- * in it; every agent or routine run in progress is its own person, sitting and typing, and is gone
- * as soon as it ends (finished runs are only in the Runs panel; dry runs are never people). Desks
- * stay empty when nobody works. Tasks are post-its on a whiteboard, routines are on a wall
- * calendar under a clock, reports are a filing cabinet, the run history a server rack and the
- * memory a bookshelf. Clicking an object opens its panel (built by app.js) beside the scene; the HUD
- * lists who is working and reaches every panel. The API is polled every few seconds and the scene
- * is updated in place. All text reaches the page as canvas drawings or textContent, never as HTML.
- * The pure decisions (who is drawn, numbering, desks, layout, labels, framing) are in logic.js.
+ * The office: crewboss's home page, a 3D view of its live team built with vendored Three.js r160.
+ * One room per team (dimmed when paused), labelled with team name, goal and headline metric (latest
+ * vs previous). Each member is a character inside its team's room (with the lead marked), seated and
+ * typing at a desk while running a task/member/team/agent run and resting in the room's rest area
+ * otherwise. Ad-hoc runs without a member appear in an independent Workspace area. Main sessions
+ * with presence appear as CEOs in the executive office. Tasks are post-its on a whiteboard,
+ * recurring tasks are on a wall calendar under a clock, reports are a filing cabinet, run history a
+ * server rack and memory a bookshelf. Clicking an object opens its panel (built by app.js) beside
+ * the scene; the HUD lists who is working and reaches every panel. The API is polled every few
+ * seconds and the scene is updated in place. All text reaches the page as canvas drawings or
+ * textContent, never as HTML. Pure decisions live in logic.js.
  */
 import {
-  BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, MAX_DUTY_MARKERS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, ZONES_START_Z, assignSeats, appearanceOf,
-  ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, dotPulseState, dutyLastRunSummary, dutyStatusOf, fitFontSize, fitPill, formatDutyNextCheck, formatElapsed, frameBox, hashOf,
-  briefPulse, initialView, isDotsApiMissing, isDutiesApiMissing, isHomeDuty, isTaskStale, layoutLabels, layoutZones, nudgeClearOf, parseTime, planZones, presentChildren, projectNameOf, projectNamesOf, roomSize, selectCeos, selectPeople, selectSceneDuties,
-  signalPriority, signalsOf, sortDuties, viewAvoid, wallLayout, wholeBox, windowZs, zoneNameOf,
+  BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, MAX_REST_SLOTS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W, ZONES_START_Z,
+  appearanceOf, assignSeats, briefPulse, ceoAgentSet, ceoHudLine, ceoLook, ceoPlacement, fitFontSize, fitPill,
+  formatElapsed, formatTaskNextCheck, frameBox, hashOf, initialView, isTaskRunning, isTaskStale, layoutLabels,
+  layoutZones, nudgeClearOf, parseTime, planTeamRooms, presentChildren, projectNameOf, projectNamesOf,
+  restSlotPlacement, roomSize, selectCeos, signalPriority, signalsOf, sortRecurringTasks, taskStatusOf,
+  viewAvoid, wallLayout, wholeBox, windowZs,
 } from './logic.js';
 
 const THREE_URL = './vendor/three.module.js';
@@ -23,12 +26,13 @@ const ORBIT_URL = './vendor/OrbitControls.js';
 const POLL_MS = 5000;
 const WALL_H = 8;
 const BACK_Z = 0;
-const MAX_ZONES = 12;
+const MAX_ROOMS = 12;
 const MAX_DESKS = 8;
-const ZONE_W = 10;
-const ZONE_HEAD = 1.4;
-const ZONE_ROW_D = 3.6;
-const ZONE_SIGN = { w: ZONE_W - 1.8, h: 1.2, y: 1.1 };
+const ROOM_W = 11.4;
+const ROOM_HEAD = 1.75;
+const ROOM_ROW_D = 3.5;
+const REST_AREA_D = 2.9;
+const ROOM_SIGN = { w: ROOM_W - 1.5, h: 1.75, y: 1.3 };
 const HUD_KEY = 'crewboss.office.hud';
 /** The framed views look at the room three-quarters on, from the front-right and above so the CEO office sits close and the back wall stays clear of the HUD. */
 const VIEW_ANGLE = { elevation: 0.66, azimuth: 0.08, alignTop: false };
@@ -195,7 +199,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   renderer.toneMappingExposure = 0.95;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.domElement.setAttribute('aria-label', 'Office: 3D view of agents, tasks, routines, duties and dots');
+  renderer.domElement.setAttribute('aria-label', 'Office: 3D view of teams, members, tasks, runs and presence');
   renderer.domElement.setAttribute('role', 'img');
   cleanups.push(() => {
     renderer.dispose();
@@ -206,12 +210,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const hudStatus = el('div');
   const hudWorking = el('div', { class: 'working' });
   const hudCeos = el('div', { class: 'working ceos', hidden: true });
-  const hudDots = el('div', { class: 'working dots', hidden: true });
-  const hudDuties = el('div', { class: 'working duties', hidden: true });
+  const hudAttention = el('div', { class: 'working attention', hidden: true });
   const views = el('div', { class: 'views' },
-    el('button', { type: 'button', text: 'Busy zones', onclick: () => frameCamera('busy') }),
+    el('button', { type: 'button', text: 'Busy rooms', onclick: () => frameCamera('busy') }),
     el('button', { type: 'button', text: 'Whole office', onclick: () => frameCamera('all') }));
-  const hudBody = el('div', { class: 'hud-body' }, hudStatus, hudCeos, hudDots, hudDuties, el('h2', { text: 'Working now' }), hudWorking, views, ui.menu());
+  const hudBody = el('div', { class: 'hud-body' }, hudStatus, hudCeos, hudAttention, el('h2', { text: 'Working now' }), hudWorking, views, ui.menu());
   const hudToggle = el('button', { type: 'button', class: 'hud-toggle', 'aria-controls': 'hud-body' });
   hudBody.id = 'hud-body';
   const setHudCollapsed = (collapsed, save = true) => {
@@ -565,11 +568,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     bulb: keep(new THREE.SphereGeometry(0.07, 8, 6)),
     window: keep(new THREE.PlaneGeometry(2.4, 2.8)),
     beam: keep(new THREE.PlaneGeometry(6.5, 2.4)),
-    dotPedestalBase: keep(new THREE.CylinderGeometry(0.32, 0.38, 0.14, 20)),
-    dotPedestalStem: keep(new THREE.CylinderGeometry(0.08, 0.11, 0.72, 16)),
-    dotPedestalDish: keep(new THREE.CylinderGeometry(0.36, 0.24, 0.08, 20)),
-    dotOrb: keep(new THREE.IcosahedronGeometry(0.28, 2)),
-    dotOrbit: keep(new THREE.TorusGeometry(0.42, 0.024, 8, 28)),
+    leadBadge: keep(new THREE.OctahedronGeometry(0.11, 0)),
+    leadCollar: keep(new THREE.TorusGeometry(0.16, 0.025, 6, 16)),
   };
   const floorTex = woodFloorTexture();
   const mat = {
@@ -605,9 +605,19 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     beam: keep(new THREE.MeshBasicMaterial({ map: beamTexture(), transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false })),
     pool: keep(new THREE.MeshBasicMaterial({ map: glowTexture(), transparent: true, opacity: 0.3, blending: THREE.AdditiveBlending, depthWrite: false })),
     mote: keep(new THREE.PointsMaterial({ color: '#fff1d6', size: 0.07, transparent: true, opacity: 0.7, depthWrite: false })),
+    leadGold: std('#d4a02c', { roughness: 0.35, metalness: 0.35 }),
+    leadRing: keep(new THREE.MeshBasicMaterial({ color: '#d4a02c', transparent: true, opacity: 0.55, depthWrite: false, side: THREE.DoubleSide })),
+    pausedDivider: std('#aba49b', { roughness: 0.95 }),
+    pausedTrim: std('#847d75', { roughness: 0.9 }),
+    restMat: std('#d8cbb7', { roughness: 0.95 }),
+    pausedRestMat: std('#b8b0a5', { roughness: 0.98 }),
+    sofaFabric: std('#b7a089'),
+    sofaCushion: std('#c9b49c'),
+    sofaWood: std('#a77d58'),
   };
   const carpetMap = carpetTexture();
   const carpets = CARPETS.map((c) => keep(new THREE.MeshStandardMaterial({ color: c, map: carpetMap, roughness: 1 })));
+  const pausedCarpet = keep(new THREE.MeshStandardMaterial({ color: '#a8a299', map: carpetMap, roughness: 1 }));
   const codeTextures = [41, 42, 43].map(codeTexture);
   const screensOn = codeTextures.map((map) => keep(new THREE.MeshBasicMaterial({ map })));
 
@@ -617,31 +627,6 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     .map(([kind, style]) => [kind, keep(new THREE.MeshBasicMaterial({
       color: style.color, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
     }))]));
-  const dutyToneMaterials = {
-    waiting: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.issues, toneMapped: false })),
-    running: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.running, toneMapped: false })),
-    active: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.ok, toneMapped: false })),
-  };
-  const dutyRingMaterials = {
-    waiting: keep(new THREE.MeshBasicMaterial({
-      color: STATUS_COLORS.issues, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
-    })),
-    running: keep(new THREE.MeshBasicMaterial({
-      color: STATUS_COLORS.running, transparent: true, opacity: 0.72, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
-    })),
-  };
-  const dotToneMaterials = {
-    waiting: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.issues, toneMapped: false })),
-    running: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.running, toneMapped: false })),
-    active: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.ok, toneMapped: false })),
-    idle: std('#d8b07c', { roughness: 0.45, metalness: 0.15 }),
-  };
-  const dotOrbitMaterials = {
-    waiting: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.issues, transparent: true, opacity: 0.8, toneMapped: false })),
-    running: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.running, transparent: true, opacity: 0.8, toneMapped: false })),
-    active: keep(new THREE.MeshBasicMaterial({ color: STATUS_COLORS.ok, transparent: true, opacity: 0.55, toneMapped: false })),
-    idle: std('#b89b72', { roughness: 0.5 }),
-  };
 
   const colorCache = new Map();
   /** One shared material per colour (shirts, skin, hair). */
@@ -735,11 +720,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const tmpVec = new THREE.Vector3();
   const projVec = new THREE.Vector3();
   const signCorner = new THREE.Vector3();
-  /** Screen rectangles of every physical zone sign, so bubbles never overlap a zone name or count. */
+  /** Screen rectangles of every physical room sign, so bubbles never overlap a team name or metric. */
   function projectSignRects(vw, vh) {
     const rects = [];
-    for (const zone of zones.values()) {
-      const m = zone.sign?.mesh;
+    for (const roomObj of rooms.values()) {
+      const m = roomObj.sign?.mesh;
       if (!m || !m.visible) continue;
       m.updateWorldMatrix(true, false);
       let x0 = Infinity;
@@ -844,8 +829,6 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const windows = new THREE.Group();
   scene.add(floor, backWall, leftWall, rightWall, skirtBack, skirtLeft, skirtRight, windows);
   let shelf = null; // the bookshelf on the left wall, moved with it
-  let dutyDesk = null; // the duties console on the left wall, moved with it
-  let lounge = null; // the break corner, beside the zones (applyData places it)
   let wallReady = false; // the things on the back wall exist (they are placed by placeWall)
 
   // The executive office: the back-right corner of the room, closed off by low glass partitions
@@ -947,73 +930,6 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     addLamp(suite, 1.0, 1.0);
   }
 
-  // Dot marker: a single sculpted pedestal + floating orb inside the Direction area.
-  // Pulses while the dot is answering or any of its responsibilities is running or waiting for reply.
-  const dotPlate = addLabel('plate', 22, 35, 70, { enabled: false });
-  dotPlate.setPlate('Dots', 'ready');
-  const dotMarker = {
-    group: new THREE.Group(),
-    orb: null,
-    orbit: null,
-    ring: null,
-    pulse: dotPulseState([]),
-  };
-  {
-    const wood = std('#6e533d', { roughness: 0.72 });
-    const base = mesh(geo.dotPedestalBase, wood);
-    base.position.y = 0.07;
-    const stem = mesh(geo.dotPedestalStem, mat.metal);
-    stem.position.y = 0.5;
-    const dish = mesh(geo.dotPedestalDish, wood);
-    dish.position.y = 0.88;
-    const orb = mesh(geo.dotOrb, dotToneMaterials.idle, { shadow: true, receive: false });
-    orb.position.y = 1.38;
-    const orbit = decor(new THREE.Mesh(geo.dotOrbit, dotOrbitMaterials.idle));
-    orbit.position.y = 1.38;
-    orbit.rotation.x = Math.PI * 0.36;
-    const ring = decor(new THREE.Mesh(geo.signalRing, dutyRingMaterials.running));
-    ring.rotation.x = -Math.PI / 2;
-    ring.scale.setScalar(0.55);
-    ring.position.y = 0.93;
-    ring.visible = false;
-    dotPlate.sprite.position.set(0, 2.28, 0);
-    dotMarker.orb = orb;
-    dotMarker.orbit = orbit;
-    dotMarker.ring = ring;
-    dotMarker.group.add(base, stem, dish, orb, orbit, ring, dotPlate.sprite);
-    dotMarker.group.position.set(2.8, 0, SUITE_D - 1.2);
-    dotMarker.group.userData.pick = { type: 'dots' };
-    dotMarker.group.visible = false;
-    suite.add(dotMarker.group);
-  }
-  function updateDotMarker() {
-    if (!state.dotsSupported) {
-      dotMarker.pulse = dotPulseState([]);
-      dotMarker.group.visible = false;
-      dotPlate.enabled = false;
-      return;
-    }
-    const pulse = dotPulseState(state.dots, { duties: state.duties, homeDuties: state.dotHomeDuties });
-    dotMarker.pulse = pulse;
-    dotMarker.group.visible = pulse.visible;
-    dotPlate.enabled = pulse.visible;
-    if (!pulse.visible) return;
-    dotMarker.group.userData.pick = pulse.targetDotId ? { type: 'dot', id: pulse.targetDotId } : { type: 'dots' };
-    dotMarker.orb.material = dotToneMaterials[pulse.tone] ?? dotToneMaterials.idle;
-    dotMarker.orbit.material = dotOrbitMaterials[pulse.tone] ?? dotOrbitMaterials.idle;
-    dotMarker.ring.visible = pulse.pulsing;
-    if (pulse.pulsing) {
-      dotMarker.ring.material = pulse.tone === 'waiting' ? dutyRingMaterials.waiting : dutyRingMaterials.running;
-    }
-    if (!pulse.pulsing || reducedMotion) {
-      dotMarker.orb.position.y = 1.36;
-      dotMarker.orb.scale.setScalar(1);
-      dotMarker.orbit.position.y = 1.36;
-      dotMarker.ring.scale.setScalar(0.55);
-    }
-    dotPlate.setPlate(pulse.label, pulse.subtitle);
-  }
-
   function buildWindow(side, z) {
     const group = new THREE.Group();
     const glass = decor(new THREE.Mesh(geo.window, mat.glass));
@@ -1075,7 +991,6 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     for (const z of windowZs(-1, d)) buildWindow(-1, z);
     for (const z of windowZs(1, d)) buildWindow(1, z);
     if (shelf) shelf.position.x = -w / 2 + 0.6;
-    if (dutyDesk) dutyDesk.position.x = -w / 2 + 0.9;
     if (wallReady) placeWall(w);
     sun.position.set(-w / 2 + 4, 26, d * 0.6);
     sun.target.position.set(0, 0, d * 0.45);
@@ -1120,7 +1035,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   scene.add(boardFrame, boardFace);
   const postits = new Map();
 
-  // Clock and routine calendar.
+  // Clock and recurring tasks calendar.
   const clock = new THREE.Group();
   clock.position.set(CALENDAR.x, CALENDAR.y + CALENDAR.h / 2 + 1.5, BACK_Z + 0.02);
   const clockFace = canvasTexture(256, 256);
@@ -1157,14 +1072,14 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   hourPivot.position.z = 0.09;
   minutePivot.position.z = 0.1;
   clock.add(clockDisc, hourPivot, minutePivot);
-  clock.userData.pick = { type: 'routines' };
+  clock.userData.pick = { type: 'recurring' };
   scene.add(clock);
 
   const calendarTexture = canvasTexture(900, 360);
   const calendar = mesh(geo.plane, keep(new THREE.MeshStandardMaterial({ map: calendarTexture.texture, roughness: 0.6 })), { shadow: false });
   calendar.scale.set(CALENDAR.w, CALENDAR.h, 1);
   calendar.position.set(CALENDAR.x, CALENDAR.y, BACK_Z + 0.03);
-  calendar.userData.pick = { type: 'routines' };
+  calendar.userData.pick = { type: 'recurring' };
   scene.add(calendar);
 
   const box = (w, h, d, material, x, y, z) => {
@@ -1199,7 +1114,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }, 3.0);
   // Run history: a server rack with blinking lights.
   const rackLights = [];
-  const rack = furniture('runs', 'Runs', 'history of agents and routines', 19.5, BACK_Z + 0.8, 0, (g) => {
+  const rack = furniture('runs', 'Runs', 'history of runs', 19.5, BACK_Z + 0.8, 0, (g) => {
     const unit = std('#4f453e');
     g.add(box(1.6, 3.2, 1.3, mat.dark, 0, 1.6, 0));
     const green = keep(new THREE.MeshBasicMaterial({ color: '#22c55e' }));
@@ -1214,7 +1129,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     }
   }, 3.95);
   // Memory: a bookshelf on the left wall.
-  shelf = furniture('memory', 'Memory', 'notes for the agents', -room.w / 2 + 0.6, 11, Math.PI / 2, (g) => {
+  shelf = furniture('memory', 'Memory', 'shared & member notes', -room.w / 2 + 0.6, 8, Math.PI / 2, (g) => {
     const wood = std('#b08560');
     g.add(box(3.2, 0.1, 0.8, wood, 0, 0.05, 0), box(3.2, 0.1, 0.8, wood, 0, 2.6, 0));
     g.add(box(0.1, 2.6, 0.8, wood, -1.55, 1.3, 0), box(0.1, 2.6, 0.8, wood, 1.55, 1.3, 0));
@@ -1228,136 +1143,6 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       }
     }
   });
-
-  // Duties: a modest side console along the left wall, holding one small marker per active duty.
-  const dutyPlate = addLabel('plate', 22, 30, 70);
-  dutyPlate.setPlate('Duties', 'ongoing goals');
-  const dutyMarkersGroup = new THREE.Group();
-  const dutyMarkers = new Map(); // duty id -> {group, beacon, ring, item, phase}
-  {
-    dutyDesk = new THREE.Group();
-    const wood = std('#b08560');
-    dutyDesk.add(
-      box(4.4, 0.06, 0.9, mat.deskTop, 0, 0.78, 0),
-      box(4.4, 0.12, 0.06, wood, 0, 0.87, -0.42),
-    );
-    for (const [lx, lz] of [[-2.05, -0.36], [2.05, -0.36], [-2.05, 0.36], [2.05, 0.36]]) {
-      const leg = mesh(geo.deskLeg, mat.metal);
-      leg.position.set(lx, 0.39, lz);
-      dutyDesk.add(leg);
-    }
-    dutyDesk.position.set(-room.w / 2 + 0.9, 0, 5.4);
-    dutyDesk.rotation.y = Math.PI / 2;
-    dutyDesk.userData.pick = { type: 'duties' };
-    dutyPlate.sprite.position.set(0, 2.55, 0);
-    dutyDesk.add(dutyPlate.sprite, dutyMarkersGroup);
-    scene.add(dutyDesk);
-  }
-  const dutyPlinthMat = std('#b08560');
-  const dutyCardMat = std('#fbf7f0', { roughness: 0.9 });
-  function makeDutyMarker(item) {
-    const group = new THREE.Group();
-    const plinth = box(0.32, 0.05, 0.28, dutyPlinthMat, 0, 0.025, 0);
-    const card = box(0.28, 0.2, 0.03, dutyCardMat, 0, 0.14, -0.05);
-    card.rotation.x = -0.22;
-    const stripe = box(0.2, 0.025, 0.034, mat.dark, 0, 0.16, -0.05);
-    stripe.rotation.x = -0.22;
-    const beacon = new THREE.Mesh(geo.mark, dutyToneMaterials[item.tone] ?? dutyToneMaterials.active);
-    beacon.scale.setScalar(0.36);
-    beacon.position.set(0, 0.42, 0);
-    const ring = decor(new THREE.Mesh(geo.signalRing, dutyRingMaterials.waiting));
-    ring.rotation.x = -Math.PI / 2;
-    ring.scale.setScalar(0.26);
-    ring.position.set(0, 0.055, 0);
-    ring.visible = false;
-    group.add(plinth, card, stripe, beacon, ring);
-    group.userData.pick = { type: 'duty', id: item.id };
-    return { group, beacon, ring, item, phase: (hashOf(item.id) % 100) / 16 };
-  }
-  function updateDutyMarkers() {
-    const supported = state.dutiesSupported;
-    dutyDesk.visible = supported;
-    dutyPlate.enabled = supported;
-    if (!supported) return;
-    const { items, hidden } = selectSceneDuties(state.duties, { max: MAX_DUTY_MARKERS });
-    const keptIds = new Set(items.map((item) => item.id));
-    for (const [id, marker] of [...dutyMarkers]) {
-      if (!keptIds.has(id)) {
-        dutyMarkersGroup.remove(marker.group);
-        dutyMarkers.delete(id);
-      }
-    }
-    const step = 0.5;
-    const startX = -((items.length - 1) * step) / 2;
-    items.forEach((item, index) => {
-      let marker = dutyMarkers.get(item.id);
-      if (!marker) {
-        marker = makeDutyMarker(item);
-        dutyMarkersGroup.add(marker.group);
-        dutyMarkers.set(item.id, marker);
-      }
-      marker.item = item;
-      marker.group.position.set(startX + index * step, 0.81, 0.04);
-      marker.beacon.material = dutyToneMaterials[item.tone] ?? dutyToneMaterials.active;
-      marker.beacon.position.y = item.pulsing ? 0.44 : 0.38;
-      marker.ring.visible = item.pulsing;
-      if (item.pulsing) marker.ring.material = dutyRingMaterials[item.tone] ?? dutyRingMaterials.waiting;
-      if (reducedMotion) {
-        marker.ring.scale.setScalar(0.26);
-        marker.beacon.rotation.y = 0;
-      }
-    });
-    const waitingCount = items.filter((item) => item.status.waiting).length;
-    dutyPlate.setPlate('Duties', waitingCount
-      ? `${waitingCount} waiting`
-      : items.length
-        ? `${items.length} active${hidden ? ` (+${hidden})` : ''}`
-        : 'ongoing goals');
-  }
-
-  // A break bay: rectangular rug matching the zone grid, sofa, armchair, coffee table, coffee counter and plant. Pure decoration.
-  lounge = new THREE.Group();
-  {
-    const fabric = std('#b7a089');
-    const cushion = std('#c9b49c');
-    const wood = std('#a77d58');
-    const rug = mesh(geo.plane, std('#dccab0'), { shadow: false });
-    rug.rotation.x = -Math.PI / 2;
-    rug.scale.set(9.4, 5.2, 1);
-    rug.position.y = 0.012;
-    lounge.add(rug);
-    // Sofa on the back-left of the rug.
-    lounge.add(box(3.4, 0.45, 1.0, fabric, -0.9, 0.225, -1.15), box(3.4, 0.75, 0.3, fabric, -0.9, 0.6, -1.6));
-    lounge.add(box(0.3, 0.6, 1.0, fabric, -2.55, 0.45, -1.15), box(0.3, 0.6, 1.0, fabric, 0.75, 0.45, -1.15));
-    lounge.add(box(1.48, 0.12, 0.85, cushion, -1.68, 0.5, -1.1), box(1.48, 0.12, 0.85, cushion, -0.12, 0.5, -1.1));
-    // Coffee table with mug in front of the sofa.
-    lounge.add(box(1.9, 0.08, 0.95, wood, -0.9, 0.42, 0.7),
-      box(0.08, 0.38, 0.08, wood, -1.75, 0.19, 0.32), box(0.08, 0.38, 0.08, wood, -0.05, 0.19, 0.32),
-      box(0.08, 0.38, 0.08, wood, -1.75, 0.19, 1.08), box(0.08, 0.38, 0.08, wood, -0.05, 0.19, 1.08));
-    const cup = mesh(geo.mug, mat.mug, { shadow: false });
-    cup.position.set(-0.5, 0.51, 0.65);
-    lounge.add(cup);
-    // Side armchair facing the coffee table, balancing the right half of the bay.
-    const chair = new THREE.Group();
-    chair.position.set(2.4, 0, 0.75);
-    chair.rotation.y = -Math.PI / 2;
-    chair.add(
-      box(1.15, 0.42, 0.95, fabric, 0, 0.21, 0),
-      box(1.15, 0.72, 0.26, fabric, 0, 0.57, -0.4),
-      box(0.22, 0.58, 0.95, fabric, -0.58, 0.43, 0),
-      box(0.22, 0.58, 0.95, fabric, 0.58, 0.43, 0),
-      box(0.95, 0.12, 0.8, cushion, 0, 0.47, 0.05),
-    );
-    lounge.add(chair);
-    // Counter with the coffee machine, tucked neatly onto the back-right of the rug.
-    lounge.add(box(1.6, 0.9, 0.68, std('#d8c7af'), 2.65, 0.45, -1.2), box(0.45, 0.55, 0.4, mat.dark, 2.55, 1.18, -1.25));
-    const counterCup = mesh(geo.mug, mat.mug, { shadow: false });
-    counterCup.position.set(3.05, 0.99, -1.15);
-    lounge.add(counterCup);
-    addPlant(lounge, -3.75, 0.85, 61);
-    lounge.traverse((m) => { m.raycast = () => {}; });
-    scene.add(lounge);
-  }
 
   /** Place the wall furniture for a room `w` wide (wallLayout) and remember the board size. */
   let postitsPerRow = 6;
@@ -1383,15 +1168,16 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   wallReady = true;
   placeWall(room.w);
 
-  // ---- Zones, desks and people ------------------------------------------------------------
-  const zones = new Map(); // key -> {key, name, order, group, rug, sign, desks, seats, depth}
-  const people = new Map(); // run id -> person
+  // ---- Team rooms, desks, rest areas and characters -----------------------------------------
+  const rooms = new Map(); // room key -> {key, id, isTeam, name, group, rug, carpetMat, dividers, trims, restGroup, restMat, lamp, sign, desks, seats, restSeats, depth, paused, data}
+  const memberChars = new Map(); // member id -> character object
+  const adHocPeople = new Map(); // run id -> character object (for runs without a member_id)
 
   function makeDesk(index) {
     const group = new THREE.Group();
     const col = index % 2;
     const row = Math.floor(index / 2);
-    group.position.set(col ? 2.3 : -2.3, 0, ZONE_HEAD + 0.9 + row * ZONE_ROW_D);
+    group.position.set(col ? 2.5 : -2.5, 0, ROOM_HEAD + 0.9 + row * ROOM_ROW_D);
     const top = mesh(geo.deskTop, mat.deskTop);
     top.position.y = 0.74;
     group.add(top);
@@ -1430,7 +1216,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     chair.add(seat, back, post, star);
     chair.position.set(0, 0, 1.0);
     group.add(chair);
-    return { group, screen, chair, index, col, runId: null };
+    return { group, screen, chair, index, col, occupantKey: null };
   }
 
   function setDeskScreen(desk, working, variant) {
@@ -1480,19 +1266,23 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     lamp.add(base, pole, shade, bulb, pool);
     lamp.position.set(x, 0, z);
     group.add(lamp);
+    return { lamp, bulb, pool };
   }
 
   /**
-   * The zone's sign: a physical plate on the front of the back screen (a plane, not a billboard),
-   * readable up close. The name is the big text; only the "N working" pill is coloured.
+   * The team room's sign: a physical plate on the front of the back wall, showing:
+   * - Line 1: Team name + status pill (PAUSED / N working / M resting) + attention badge if waiting/proposals
+   * - Line 2: Team goal
+   * - Line 3: Headline metric (latest vs previous) or team summary when no metric is configured
    */
-  function makeZoneSign() {
-    const c = canvasTexture(1640, 240);
+  function makeRoomSign(pick) {
+    const c = canvasTexture(1640, 340);
     const material = keep(new THREE.MeshBasicMaterial({ map: c.texture, toneMapped: false }));
     const plane = new THREE.Mesh(geo.plane, material);
-    plane.scale.set(ZONE_SIGN.w, ZONE_SIGN.h, 1);
-    plane.position.set(0, ZONE_SIGN.y, 0.35 + 0.05 + 0.012);
-    plane.raycast = () => {};
+    plane.scale.set(ROOM_SIGN.w, ROOM_SIGN.h, 1);
+    plane.position.set(0, ROOM_SIGN.y, 0.35 + 0.05 + 0.014);
+    if (pick) plane.userData.pick = pick;
+    else plane.raycast = () => {};
     let last = '';
     const { ctx } = c;
     const measure = (text, size, weight = 'bold') => {
@@ -1501,90 +1291,267 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     };
     return {
       mesh: plane,
-      setSign(name, working, open) {
-        const key = `${name}|${working}|${open}`;
+      setSign(roomData) {
+        const {
+          name, goal, paused, workingCount, members, metricText, openTasksCount, waitingCount, pendingProposalsCount, lead, isTeam,
+        } = roomData;
+        const memberCount = members.length;
+        const key = `${name}|${goal}|${paused}|${workingCount}|${memberCount}|${metricText}|${openTasksCount}|${waitingCount}|${pendingProposalsCount}|${lead?.name ?? ''}`;
         if (key === last) return;
         last = key;
-        const accent = working ? STATUS_COLORS.running : '#b3a693';
-        ctx.clearRect(0, 0, 1640, 240);
-        roundRect(ctx, 6, 6, 1628, 228, 36);
-        ctx.fillStyle = PALETTE.paper;
+        const paper = paused ? '#e4ddd3' : PALETTE.paper;
+        const ink = paused ? '#675f56' : PALETTE.ink;
+        const inkSoft = paused ? '#82796f' : PALETTE.inkSoft;
+        const border = paused ? '#c5bcb0' : PALETTE.line;
+        const pillText = paused
+          ? 'PAUSED'
+          : workingCount > 0
+            ? `${workingCount} working`
+            : memberCount > 0
+              ? `${memberCount} resting`
+              : 'quiet';
+        const pillAccent = paused
+          ? '#8a8278'
+          : workingCount > 0
+            ? STATUS_COLORS.running
+            : '#a59a8a';
+
+        ctx.clearRect(0, 0, 1640, 340);
+        roundRect(ctx, 6, 6, 1628, 328, 34);
+        ctx.fillStyle = paper;
         ctx.fill();
         ctx.lineWidth = 6;
-        ctx.strokeStyle = PALETTE.line;
+        ctx.strokeStyle = border;
         ctx.stroke();
+
         ctx.textBaseline = 'middle';
         ctx.textAlign = 'left';
-        // Right side: the pill sized to its text, then the open count; the name gets what is left.
-        const pillText = `${working} working`;
-        const pill = fitPill(measure(pillText, 80), { pad: 36 });
-        const openText = `${open} open`;
-        const openW = measure(openText, 56, 'normal');
-        const right = 1640 - 48;
-        const pillX = right - pill.width;
-        const openX = pillX - 36 - openW;
-        const nameMax = openX - 48 - 56;
-        const { px } = fitFontSize((t, size) => measure(t, size), name, nameMax, 130, 56);
-        ctx.font = `bold ${px}px system-ui, sans-serif`;
-        ctx.fillStyle = PALETTE.ink;
-        ctx.fillText(wrapLines(ctx, name, nameMax, 1)[0] ?? '', 56, 124);
-        ctx.font = '56px system-ui, sans-serif';
-        ctx.fillStyle = PALETTE.inkSoft;
-        ctx.fillText(openText, openX, 126);
-        roundRect(ctx, pillX, 60, pill.width, 120, 60);
-        ctx.fillStyle = accent;
+
+        // Top row: status pill (and optional attention pill) on the right, team name on the left.
+        const pill = fitPill(measure(pillText, 54), { pad: 30 });
+        let rightCursor = 1640 - 44;
+        const pillX = rightCursor - pill.width;
+        roundRect(ctx, pillX, 34, pill.width, 84, 42);
+        ctx.fillStyle = pillAccent;
         ctx.fill();
-        ctx.font = 'bold 80px system-ui, sans-serif';
+        ctx.font = 'bold 54px system-ui, sans-serif';
         ctx.fillStyle = '#ffffff';
-        ctx.fillText(pillText, pillX + pill.textX, 124);
+        ctx.fillText(pillText, pillX + pill.textX, 77);
+        rightCursor = pillX - 20;
+
+        const attentionCount = (waitingCount || 0) + (pendingProposalsCount || 0);
+        if (attentionCount > 0 && !paused) {
+          const attText = waitingCount ? `? ${waitingCount}` : `${pendingProposalsCount} prop`;
+          const att = fitPill(measure(attText, 46), { pad: 24 });
+          const attX = rightCursor - att.width;
+          roundRect(ctx, attX, 40, att.width, 72, 36);
+          ctx.fillStyle = STATUS_COLORS.issues;
+          ctx.fill();
+          ctx.font = 'bold 46px system-ui, sans-serif';
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(attText, attX + att.textX, 77);
+          rightCursor = attX - 20;
+        }
+
+        const nameMax = Math.max(240, rightCursor - 56);
+        const { px } = fitFontSize((t, size) => measure(t, size), name, nameMax, 92, 46);
+        ctx.font = `bold ${px}px system-ui, sans-serif`;
+        ctx.fillStyle = ink;
+        ctx.fillText(wrapLines(ctx, name, nameMax, 1)[0] ?? '', 48, 78);
+
+        // Middle row: team goal.
+        const goalLine = goal || (isTeam ? 'No goal set' : 'Ad-hoc runs & independent members');
+        ctx.font = goal ? '44px system-ui, sans-serif' : 'italic 40px system-ui, sans-serif';
+        ctx.fillStyle = goal ? ink : inkSoft;
+        ctx.fillText(wrapLines(ctx, goalLine, 1544, 1)[0] ?? '', 48, 174);
+
+        // Divider hairline above bottom metric/summary strip.
+        ctx.fillStyle = border;
+        ctx.fillRect(48, 224, 1544, 3);
+
+        // Bottom row: headline metric (latest vs previous) or summary strip.
+        if (metricText) {
+          const badgeW = measure('METRIC', 32) + 34;
+          roundRect(ctx, 48, 246, badgeW, 56, 14);
+          ctx.fillStyle = paused ? '#9b9388' : '#a8664c';
+          ctx.fill();
+          ctx.font = 'bold 32px system-ui, sans-serif';
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText('METRIC', 65, 275);
+          ctx.font = 'bold 44px system-ui, sans-serif';
+          ctx.fillStyle = ink;
+          ctx.fillText(wrapLines(ctx, metricText, 1544 - badgeW - 24, 1)[0] ?? '', 48 + badgeW + 24, 275);
+        } else {
+          const parts = [];
+          if (lead?.name) parts.push(`Lead: ${lead.name}`);
+          if (memberCount) parts.push(`${memberCount} member${memberCount === 1 ? '' : 's'}`);
+          if (openTasksCount) parts.push(`${openTasksCount} open task${openTasksCount === 1 ? '' : 's'}`);
+          const foot = parts.join('  ·  ') || 'No members yet';
+          ctx.font = '40px system-ui, sans-serif';
+          ctx.fillStyle = inkSoft;
+          ctx.fillText(wrapLines(ctx, foot, 1544, 1)[0] ?? '', 48, 274);
+        }
         c.texture.needsUpdate = true;
       },
     };
   }
 
-  function makeZone(key, name) {
+  /** Build the cozy rest nook at the front of a team room where resting members sit or stand. */
+  function makeRestArea(seed) {
+    const restGroup = new THREE.Group();
+    const restMat = mesh(geo.plane, mat.restMat, { shadow: false });
+    restMat.rotation.x = -Math.PI / 2;
+    restMat.scale.set(9.4, REST_AREA_D - 0.35, 1);
+    restMat.position.y = 0.018;
+    restGroup.add(restMat);
+
+    // 3-seat sofa along the back-left of the rest area (seats at x = -2.0, -1.0, 0.0; z = -0.55).
+    restGroup.add(
+      box(3.6, 0.42, 0.88, mat.sofaFabric, -1.0, 0.21, -0.62),
+      box(3.6, 0.72, 0.22, mat.sofaFabric, -1.0, 0.56, -0.98),
+      box(0.22, 0.56, 0.88, mat.sofaFabric, -2.75, 0.42, -0.62),
+      box(0.22, 0.56, 0.88, mat.sofaFabric, 0.75, 0.42, -0.62),
+      box(1.06, 0.1, 0.74, mat.sofaCushion, -2.02, 0.45, -0.58),
+      box(1.06, 0.1, 0.74, mat.sofaCushion, -1.0, 0.45, -0.58),
+      box(1.06, 0.1, 0.74, mat.sofaCushion, 0.02, 0.45, -0.58),
+    );
+    // Coffee table with mugs in front of the sofa.
+    restGroup.add(
+      box(1.75, 0.07, 0.75, mat.sofaWood, -0.7, 0.38, 0.35),
+      box(0.07, 0.35, 0.07, mat.sofaWood, -1.48, 0.175, 0.06),
+      box(0.07, 0.35, 0.07, mat.sofaWood, 0.08, 0.175, 0.06),
+      box(0.07, 0.35, 0.07, mat.sofaWood, -1.48, 0.175, 0.64),
+      box(0.07, 0.35, 0.07, mat.sofaWood, 0.08, 0.175, 0.64),
+    );
+    const cup1 = mesh(geo.mug, mat.mug, { shadow: false });
+    cup1.position.set(-1.05, 0.46, 0.3);
+    const cup2 = mesh(geo.mug, mat.mug, { shadow: false });
+    cup2.position.set(-0.32, 0.46, 0.42);
+    restGroup.add(cup1, cup2);
+
+    // Side armchair on the right (slot 3: x = 2.35, z = 0.15, facing left).
+    const armChair = new THREE.Group();
+    armChair.position.set(2.45, 0, 0.15);
+    armChair.rotation.y = -Math.PI / 2;
+    armChair.add(
+      box(0.96, 0.42, 0.84, mat.sofaFabric, 0, 0.21, 0),
+      box(0.96, 0.7, 0.2, mat.sofaFabric, 0, 0.55, -0.34),
+      box(0.18, 0.54, 0.84, mat.sofaFabric, -0.48, 0.4, 0),
+      box(0.18, 0.54, 0.84, mat.sofaFabric, 0.48, 0.4, 0),
+      box(0.76, 0.1, 0.68, mat.sofaCushion, 0, 0.45, 0.04),
+    );
+    restGroup.add(armChair);
+
+    // Side pouf/chair on the left (slot 4: x = -3.25, z = 0.25, facing right).
+    const pouf = box(0.78, 0.42, 0.78, mat.sofaCushion, -3.32, 0.21, 0.25);
+    restGroup.add(pouf);
+
+    addPlant(restGroup, 4.05, 0.55, seed + 17);
+    // Let hover/click pass through rest furniture so seated/standing resting members are easy to pick.
+    restGroup.traverse((m) => { m.raycast = () => {}; });
+    return { restGroup, restMat };
+  }
+
+  function makeTeamRoom(roomData) {
+    const { key, name, id, isTeam } = roomData;
     const group = new THREE.Group();
-    const rug = mesh(geo.plane, carpets[hashOf(key) % carpets.length], { shadow: false });
+    const carpetMat = carpets[hashOf(key) % carpets.length];
+    const rug = mesh(geo.plane, carpetMat, { shadow: false });
     rug.rotation.x = -Math.PI / 2;
+    if (isTeam) rug.userData.pick = { type: 'team', id };
     group.add(rug);
-    // A low screen at the back of the zone separates it from the next one.
-    const divider = mesh(unitBox, mat.divider);
-    divider.scale.set(ZONE_W - 1.2, 1.8, 0.1);
-    divider.position.set(0, 0.9, 0.35);
-    const trim = mesh(unitBox, mat.trim, { shadow: false });
-    trim.scale.set(ZONE_W - 1.1, 0.06, 0.14);
-    trim.position.set(0, 1.8, 0.35);
-    group.add(divider, trim);
-    addPlant(group, -ZONE_W / 2 + 0.7, 0.9, hashOf(key));
-    addLamp(group, ZONE_W / 2 - 0.7, 0.9);
-    const sign = makeZoneSign();
+
+    // Low partition walls framing the team's room: back wall + short side returns.
+    const backDiv = mesh(unitBox, mat.divider);
+    backDiv.scale.set(ROOM_W - 0.6, 2.3, 0.1);
+    backDiv.position.set(0, 1.15, 0.35);
+    const backTrim = mesh(unitBox, mat.trim, { shadow: false });
+    backTrim.scale.set(ROOM_W - 0.5, 0.07, 0.14);
+    backTrim.position.set(0, 2.3, 0.35);
+    const sideLeft = mesh(unitBox, mat.divider);
+    sideLeft.scale.set(0.1, 1.5, 2.4);
+    sideLeft.position.set(-ROOM_W / 2 + 0.35, 0.75, 1.5);
+    const sideLeftTrim = mesh(unitBox, mat.trim, { shadow: false });
+    sideLeftTrim.scale.set(0.14, 0.06, 2.45);
+    sideLeftTrim.position.set(-ROOM_W / 2 + 0.35, 1.5, 1.5);
+    const sideRight = mesh(unitBox, mat.divider);
+    sideRight.scale.set(0.1, 1.5, 2.4);
+    sideRight.position.set(ROOM_W / 2 - 0.35, 0.75, 1.5);
+    const sideRightTrim = mesh(unitBox, mat.trim, { shadow: false });
+    sideRightTrim.scale.set(0.14, 0.06, 2.45);
+    sideRightTrim.position.set(ROOM_W / 2 - 0.35, 1.5, 1.5);
+    group.add(backDiv, backTrim, sideLeft, sideLeftTrim, sideRight, sideRightTrim);
+
+    addPlant(group, -ROOM_W / 2 + 0.85, 0.95, hashOf(key));
+    const lamp = addLamp(group, ROOM_W / 2 - 0.85, 0.95);
+    const sign = makeRoomSign(isTeam ? { type: 'team', id } : null);
     group.add(sign.mesh);
+
+    const { restGroup, restMat } = makeRestArea(hashOf(key));
+    group.add(restGroup);
+
     scene.add(group);
-    return { key, name, group, rug, sign, desks: [], seats: new Map(), depth: 0 };
+    return {
+      key,
+      id,
+      isTeam,
+      name,
+      group,
+      rug,
+      carpetMat,
+      dividers: [backDiv, sideLeft, sideRight],
+      trims: [backTrim, sideLeftTrim, sideRightTrim],
+      restGroup,
+      restMat,
+      lamp,
+      sign,
+      desks: [],
+      seats: new Map(),
+      restSeats: new Map(),
+      depth: 0,
+      paused: false,
+      data: roomData,
+    };
   }
 
-  /** Give the zone `count` desks (two columns, rows towards the front) and size its rug. */
-  function sizeZone(zone, count) {
-    while (zone.desks.length < count) {
-      const desk = makeDesk(zone.desks.length);
-      zone.group.add(desk.group);
-      zone.desks.push(desk);
-    }
-    while (zone.desks.length > count) {
-      const desk = zone.desks.pop();
-      zone.group.remove(desk.group);
-    }
-    zone.depth = ZONE_HEAD + (count / 2) * ZONE_ROW_D + 0.6;
-    zone.rug.scale.set(ZONE_W - 0.2, zone.depth, 1);
-    zone.rug.position.set(0, 0.01, zone.depth / 2);
+  function setRoomPaused(roomObj, paused) {
+    roomObj.paused = Boolean(paused);
+    roomObj.rug.material = paused ? pausedCarpet : roomObj.carpetMat;
+    for (const d of roomObj.dividers) d.material = paused ? mat.pausedDivider : mat.divider;
+    for (const t of roomObj.trims) t.material = paused ? mat.pausedTrim : mat.trim;
+    roomObj.restMat.material = paused ? mat.pausedRestMat : mat.restMat;
+    roomObj.lamp.bulb.visible = !paused;
+    roomObj.lamp.pool.visible = !paused;
   }
 
-  function removeZone(zone) {
-    for (const [id, person] of [...people]) if (person.zoneKey === zone.key) removePerson(id);
-    for (let i = plants.length - 1; i >= 0; i -= 1) if (plants[i].parent === zone.group) plants.splice(i, 1);
-    freeMaterial(zone.sign.mesh.material);
-    scene.remove(zone.group);
-    zones.delete(zone.key);
+  /** Give the room `count` desks (two columns, rows towards the front), place the rest area in front, and size the rug. */
+  function sizeRoom(roomObj, count, showRestArea = true) {
+    while (roomObj.desks.length < count) {
+      const desk = makeDesk(roomObj.desks.length);
+      roomObj.group.add(desk.group);
+      roomObj.desks.push(desk);
+    }
+    while (roomObj.desks.length > count) {
+      const desk = roomObj.desks.pop();
+      roomObj.group.remove(desk.group);
+    }
+    const desksEndZ = ROOM_HEAD + (count / 2) * ROOM_ROW_D + 0.35;
+    roomObj.restGroup.visible = showRestArea;
+    roomObj.restGroup.position.set(0, 0, desksEndZ + REST_AREA_D / 2);
+    roomObj.depth = showRestArea ? desksEndZ + REST_AREA_D + 0.4 : desksEndZ + 0.45;
+    roomObj.rug.scale.set(ROOM_W - 0.2, roomObj.depth, 1);
+    roomObj.rug.position.set(0, 0.01, roomObj.depth / 2);
+  }
+
+  function removeRoom(roomObj) {
+    for (const [id, char] of [...memberChars]) if (char.roomKey === roomObj.key) removeMemberChar(id);
+    for (const [id, person] of [...adHocPeople]) if (person.roomKey === roomObj.key) removeAdHocPerson(id);
+    for (let i = plants.length - 1; i >= 0; i -= 1) {
+      if (plants[i].parent === roomObj.group || plants[i].parent === roomObj.restGroup) plants.splice(i, 1);
+    }
+    freeMaterial(roomObj.sign.mesh.material);
+    scene.remove(roomObj.group);
+    rooms.delete(roomObj.key);
   }
 
   // ---- People ---------------------------------------------------------------------------------
@@ -1612,6 +1579,22 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       const vest = mesh(geo.vest, colorMaterial(hsl(look.vest)));
       vest.position.y = 1.32;
       body.add(vest);
+    }
+    let leadCrest = null;
+    if (look.lead && !suit) {
+      // Gold collar accent + floating diamond emblem so the team lead stands out at a glance.
+      const collar = mesh(geo.leadCollar, mat.leadGold, { shadow: false, receive: false });
+      collar.rotation.x = Math.PI / 2;
+      collar.position.y = 1.66;
+      body.add(collar);
+      leadCrest = decor(new THREE.Mesh(geo.leadBadge, mat.leadGold));
+      leadCrest.position.set(0, 2.38, 0);
+      body.add(leadCrest);
+      const leadRing = decor(new THREE.Mesh(geo.halo, mat.leadRing));
+      leadRing.rotation.x = -Math.PI / 2;
+      leadRing.scale.setScalar(0.75);
+      leadRing.position.set(0, 0.032, 0.06);
+      group.add(leadRing);
     }
     if (suit) {
       const jacket = mesh(geo.jacket, suit);
@@ -1705,7 +1688,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       return { hip, knee };
     });
 
-    return { group, body, headPivot, arms, legs };
+    return { group, body, headPivot, arms, legs, leadCrest };
   }
 
   /** The ring on the floor that marks the agents (and the CEO) a hover points at; the animation loop pulses it. */
@@ -1718,25 +1701,29 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     return halo;
   }
 
-  let hoveredPersonId = null;
-  function syncPersonLabel(person) {
-    const active = Boolean(person.signal);
-    const hovered = person.id === hoveredPersonId;
-    person.label.enabled = active || hovered;
-    person.label.priority = active ? signalPriority(person.signal) : (hovered ? 110 : 20);
+  let hoveredCharKey = null; // 'member:<id>' or 'run:<id>'
+  function getCharByHoverKey(key) {
+    if (!key) return null;
+    if (key.startsWith('member:')) return memberChars.get(key.slice(7)) ?? null;
+    if (key.startsWith('run:')) return adHocPeople.get(Number(key.slice(4))) ?? adHocPeople.get(key.slice(4)) ?? null;
+    return null;
   }
-  function setHoveredPerson(id) {
-    if (id === hoveredPersonId) return;
-    const prev = hoveredPersonId !== null ? people.get(hoveredPersonId) : null;
-    hoveredPersonId = id;
-    if (prev) syncPersonLabel(prev);
-    const next = id !== null ? people.get(id) : null;
-    if (next) syncPersonLabel(next);
+  function syncCharLabel(char) {
+    const active = Boolean(char.signal);
+    const hovered = char.hoverKey === hoveredCharKey;
+    char.label.enabled = active || hovered;
+    char.label.priority = active ? signalPriority(char.signal) : (hovered ? 110 : 20);
+  }
+  function setHoveredChar(hoverKey) {
+    if (hoverKey === hoveredCharKey) return;
+    const prev = getCharByHoverKey(hoveredCharKey);
+    hoveredCharKey = hoverKey;
+    if (prev) syncCharLabel(prev);
+    const next = getCharByHoverKey(hoverKey);
+    if (next) syncCharLabel(next);
   }
 
-  function makePerson(p) {
-    const { run } = p;
-    const figure = makeFigure(appearanceOf(run, p.n, p.count), run.id);
+  function attachCharDecor(figure, pick) {
     const { group } = figure;
     const halo = makeHalo();
     group.add(halo);
@@ -1745,95 +1732,187 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     signalHalo.position.set(0, 0.045, 0.08);
     signalHalo.visible = false;
     group.add(signalHalo);
-    // Compact bubble over the head: shown on hover or while signalling (question, blocked, note); always clear of zone signs.
     const label = addLabel('bubble', 44, 20, 110, { enabled: false, avoidSigns: true });
-    label.sprite.position.set(0, 2.0, 0);
+    label.sprite.position.set(0, 2.05, 0);
     group.add(label.sprite);
-    // A floating gem above the raised hand while the agent asks, is blocked or leaves a note (run events).
     const mark = decor(new THREE.Mesh(geo.mark, signalMaterials.question));
     mark.visible = false;
     mark.position.set(0.42, MARK_Y, 0);
     group.add(mark);
-    group.userData.pick = { type: 'run', id: run.id };
+    group.userData.pick = pick;
+    return { halo, signalHalo, label, mark };
+  }
+
+  function makeMemberChar(memberState) {
+    const figure = makeFigure(appearanceOf({ name: memberState.name, lead: memberState.lead }), memberState.id);
+    const uiDecor = attachCharDecor(figure, { type: 'member', id: memberState.id });
     return {
-      id: run.id, ...figure, label, halo, signalHalo, mark, signal: null, run, p, state: null, desk: null, zoneKey: '', zoneName: '',
-      phase: (hashOf(run.id) % 100) / 16, variant: hashOf(run.id),
+      kind: 'member',
+      id: memberState.id,
+      hoverKey: `member:${memberState.id}`,
+      lead: memberState.lead,
+      ...figure,
+      ...uiDecor,
+      signal: null,
+      m: memberState,
+      state: null,
+      restPose: null,
+      desk: null,
+      restSlot: null,
+      roomKey: '',
+      roomName: '',
+      phase: (hashOf(memberState.id) % 100) / 16,
+      variant: hashOf(memberState.id),
     };
   }
 
-  /** Show (or clear) what a person is signalling: the gem, floor ring, raised hand and bubble priority. */
-  function setSignal(person, signal) {
-    person.signal = signal ?? null;
+  function makeAdHocPerson(p) {
+    const { run } = p;
+    const figure = makeFigure(appearanceOf(run, p.n, p.count), run.id);
+    const uiDecor = attachCharDecor(figure, { type: 'run', id: run.id });
+    return {
+      kind: 'run',
+      id: run.id,
+      hoverKey: `run:${run.id}`,
+      ...figure,
+      ...uiDecor,
+      signal: null,
+      run,
+      p,
+      state: null,
+      desk: null,
+      roomKey: '',
+      roomName: '',
+      phase: (hashOf(run.id) % 100) / 16,
+      variant: hashOf(run.id),
+    };
+  }
+
+  /** Show (or clear) what a character is signalling: the gem, floor ring, raised hand and bubble priority. */
+  function setSignal(char, signal) {
+    char.signal = signal ?? null;
     const urgent = Boolean(signal) && signal.kind !== 'note';
-    person.mark.visible = Boolean(signal);
-    person.signalHalo.visible = urgent;
+    char.mark.visible = Boolean(signal);
+    char.signalHalo.visible = urgent;
     if (signal) {
-      person.mark.material = signalMaterials[signal.kind];
-      person.signalHalo.material = signalHaloMaterials[signal.kind];
+      char.mark.material = signalMaterials[signal.kind];
+      char.signalHalo.material = signalHaloMaterials[signal.kind];
     }
-    syncPersonLabel(person);
-    if (reducedMotion || urgent) {
-      // Set the raised hand immediately (the animation loop waves it smoothly when motion is enabled).
-      person.body.position.y = urgent ? -0.28 : -0.34;
-      person.arms[1].shoulder.rotation.x = urgent ? 3.05 : 0.5;
-      person.arms[1].shoulder.rotation.z = urgent ? 0.62 : 0;
-      person.arms[1].elbow.rotation.x = urgent ? 0.04 : 1.0;
-      person.arms[1].elbow.rotation.z = 0;
+    syncCharLabel(char);
+    if ((reducedMotion || urgent) && char.state === 'working') {
+      char.body.position.y = urgent ? -0.28 : -0.34;
+      char.arms[1].shoulder.rotation.x = urgent ? 3.05 : 0.5;
+      char.arms[1].shoulder.rotation.z = urgent ? 0.62 : 0;
+      char.arms[1].elbow.rotation.x = urgent ? 0.04 : 1.0;
+      char.arms[1].elbow.rotation.z = 0;
     }
   }
 
-  function removePerson(runId) {
-    const person = people.get(runId);
+  function releaseDesk(char) {
+    if (!char.desk) return;
+    if (char.desk.occupantKey === char.hoverKey) {
+      char.desk.occupantKey = null;
+      setDeskScreen(char.desk, false, 0);
+      setDeskChair(char.desk, null);
+    }
+    char.desk = null;
+  }
+
+  function removeMemberChar(memberId) {
+    const char = memberChars.get(memberId);
+    if (!char) return;
+    char.group.parent?.remove(char.group);
+    removeLabel(char.label);
+    releaseDesk(char);
+    memberChars.delete(memberId);
+  }
+
+  function removeAdHocPerson(runId) {
+    const person = adHocPeople.get(runId);
     if (!person) return;
     person.group.parent?.remove(person.group);
     removeLabel(person.label);
-    if (person.desk) {
-      person.desk.runId = null;
-      setDeskScreen(person.desk, false, 0);
-      setDeskChair(person.desk, null);
-    }
-    people.delete(runId);
+    releaseDesk(person);
+    adHocPeople.delete(runId);
   }
 
-  /** Everybody drawn is working: seated at the desk, typing (the animation loop moves the limbs). */
-  function poseFor(person) {
-    const { desk } = person;
-    person.body.position.y = -0.34;
-    for (const leg of person.legs) {
+  /** Seated at a desk, typing. */
+  function poseWorking(char) {
+    const { desk } = char;
+    char.body.position.y = -0.34;
+    for (const leg of char.legs) {
       leg.hip.rotation.x = Math.PI / 2;
       leg.knee.rotation.x = -Math.PI / 2;
     }
-    for (const arm of person.arms) {
+    for (const arm of char.arms) {
       arm.shoulder.rotation.x = 0.5;
+      arm.shoulder.rotation.z = 0;
       arm.elbow.rotation.x = 1.0;
+      arm.elbow.rotation.z = 0;
     }
-    person.group.position.set(0, 0, 0.72);
-    person.group.rotation.y = 0;
-    person.body.rotation.set(0, 0, 0);
-    person.headPivot.rotation.set(0, 0, 0);
-    setDeskScreen(desk, true, person.variant);
-    setDeskChair(desk, 'working');
+    char.group.position.set(0, 0, 0.72);
+    char.group.rotation.y = 0;
+    char.body.rotation.set(0, 0, 0);
+    char.headPivot.rotation.set(0, 0, 0);
+    if (desk) {
+      setDeskScreen(desk, true, char.variant);
+      setDeskChair(desk, 'working');
+    }
   }
 
-  /** Label texts that change with time (elapsed, "n min ago"); cheap, called every second. */
-  function refreshPersonText(person, now) {
+  /** Resting in the room's rest area: seated comfortably on the sofa/chair or standing casually. */
+  function poseResting(char, slotIndex) {
+    const at = restSlotPlacement(slotIndex);
+    char.restPose = at.pose;
+    char.group.position.set(at.x, 0, at.z);
+    char.group.rotation.y = at.rotY;
+    const seated = at.pose === 'seated';
+    char.body.position.y = seated ? -0.36 : 0;
+    for (const leg of char.legs) {
+      leg.hip.rotation.x = seated ? Math.PI / 2 : 0;
+      leg.knee.rotation.x = seated ? -Math.PI / 2 : 0;
+    }
+    for (const arm of char.arms) {
+      arm.shoulder.rotation.x = seated ? 0.25 : 0.06;
+      arm.shoulder.rotation.z = 0;
+      arm.elbow.rotation.x = seated ? 0.55 : 0.16;
+      arm.elbow.rotation.z = 0;
+    }
+    char.body.rotation.set(0, 0, 0);
+    char.headPivot.rotation.set(0, 0, 0);
+  }
+
+  /** Label texts that change with time (elapsed); cheap, called every second. */
+  function refreshMemberText(char, now) {
+    const { m } = char;
+    const title = `${m.lead ? '★ ' : ''}${m.name}${m.role ? ` · ${m.role}` : ''}`;
+    const style = char.signal ? SIGNAL_STYLE[char.signal.kind] : null;
+    const urgent = Boolean(style) && char.signal.kind !== 'note';
+    if (style) {
+      char.label.setBubble(title, `${style.mark} ${char.signal.message}`, style.color, urgent, style.ink);
+    } else if (m.state === 'working' && m.activeRun) {
+      const elapsed = formatElapsed(now - parseTime(m.activeRun.started_at));
+      const detail = m.currentWork ? `${elapsed} · ${m.currentWork}` : `${elapsed} · working`;
+      char.label.setBubble(title, detail, STATUS_COLORS.running);
+    } else if (m.paused) {
+      char.label.setBubble(title, 'paused · resting', STATUS_COLORS.skipped);
+    } else {
+      const restLine = m.openTasksCount
+        ? `resting · ${m.openTasksCount} open task${m.openTasksCount === 1 ? '' : 's'}`
+        : 'resting';
+      char.label.setBubble(title, restLine, '#8b9a66');
+    }
+  }
+
+  function refreshAdHocText(person, now) {
     const { run } = person;
-    const where = run.repo || person.zoneName;
+    const where = run.repo || person.roomName;
     const style = person.signal ? SIGNAL_STYLE[person.signal.kind] : null;
     const urgent = Boolean(style) && person.signal.kind !== 'note';
     person.label.setBubble(`${person.p.label} · ${where}`, style
       ? `${style.mark} ${person.signal.message}`
       : `${formatElapsed(now - parseTime(run.started_at))} · working`, style ? style.color : STATUS_COLORS.running,
     urgent, style?.ink ?? null);
-  }
-
-  function updatePerson(person, p, zone, now) {
-    person.p = p;
-    person.run = p.run;
-    person.zoneName = zone.name;
-    if (person.state !== p.state) poseFor(person);
-    person.state = p.state;
-    refreshPersonText(person, now);
   }
 
   // ---- CEOs: the main sessions with a presence, in the executive office --------------------------
@@ -1936,7 +2015,10 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   function setHighlight(session) {
     highlighted = session && ceos.has(session) ? session : null;
     const ids = ceoAgentSet(ceoList, highlighted);
-    for (const person of people.values()) person.halo.visible = ids.has(person.id);
+    for (const person of adHocPeople.values()) person.halo.visible = ids.has(person.id);
+    for (const char of memberChars.values()) {
+      char.halo.visible = Boolean(char.m?.activeRun && ids.has(char.m.activeRun.id));
+    }
     for (const [name, f] of ceos) f.halo.visible = name === highlighted;
   }
 
@@ -1964,7 +2046,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     wrapLines(ctx, task.title, 228, 5).forEach((line, i) => ctx.fillText(line, 14, 38 + i * 34));
     ctx.font = '22px system-ui, sans-serif';
     ctx.fillStyle = '#4b5563';
-    ctx.fillText(wrapLines(ctx, `${task.project}${task.assignee ? ` · ${task.assignee}` : ''}`, 228, 1)[0] ?? '', 14, 222);
+    ctx.fillText(wrapLines(ctx, `${task.project}${task.member_name ? ` · ${task.member_name}` : ''}`, 228, 1)[0] ?? '', 14, 222);
     texture.needsUpdate = true;
   }
 
@@ -2027,7 +2109,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
         postits.set(id, postit);
       }
       const project = projectNameOf(task.project, projectNames, task.project_name);
-      const key = `${task.title}|${task.priority}|${project}|${task.assignee}|${isTaskStale(task)}`;
+      const key = `${task.title}|${task.priority}|${project}|${task.member_name ?? ''}|${isTaskStale(task)}`;
       if (key !== postit.key) {
         postit.key = key;
         drawPostit(postit, { ...task, project });
@@ -2039,10 +2121,12 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     }
   }
 
-  // ---- Routines calendar ------------------------------------------------------------------
+  // ---- Recurring tasks calendar -----------------------------------------------------------
   let calendarKey = '';
-  function updateCalendar(routines) {
-    const key = JSON.stringify(routines.map((r) => [r.name, r.enabled, r.running, r.next_run, r.last?.status]));
+  function updateCalendar(recurringTasks, runs = []) {
+    const active = sortRecurringTasks(recurringTasks).filter((t) => t.status !== 'retired');
+    const now = Date.now();
+    const key = JSON.stringify(active.map((t) => [t.id, t.title, t.status, t.awaiting_reply, isTaskRunning(t, runs), t.next_check_at ?? t.next_run, t.last_run?.status]));
     if (key === calendarKey) return;
     calendarKey = key;
     const { ctx, texture } = calendarTexture;
@@ -2053,34 +2137,40 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     ctx.fillStyle = PALETTE.paper;
     ctx.font = 'bold 30px system-ui, sans-serif';
     ctx.textBaseline = 'middle';
-    ctx.fillText('Routines · next runs', 20, 28);
+    ctx.fillText('Recurring tasks · next runs', 20, 28);
     ctx.textBaseline = 'top';
-    const sorted = routines.slice().sort((a, b) => String(a.next_run ?? '~').localeCompare(String(b.next_run ?? '~')));
-    if (!sorted.length) {
+    if (!active.length) {
       ctx.fillStyle = '#6b7280';
       ctx.font = '26px system-ui, sans-serif';
-      ctx.fillText('No routines in the configuration.', 20, 80);
+      ctx.fillText('No recurring tasks configured.', 20, 80);
     }
-    sorted.slice(0, 6).forEach((r, i) => {
+    active.slice(0, 6).forEach((t, i) => {
       const y = 72 + i * 46;
-      ctx.fillStyle = r.running ? STATUS_COLORS.running : (STATUS_COLORS[r.last?.status] ?? '#d1d5db');
+      const running = isTaskRunning(t, runs);
+      const status = taskStatusOf(t);
+      ctx.fillStyle = status.waiting
+        ? STATUS_COLORS.issues
+        : running
+          ? STATUS_COLORS.running
+          : status.key === 'paused'
+            ? STATUS_COLORS.skipped
+            : (STATUS_COLORS[t.last_run?.status] ?? '#8b9a66');
       ctx.beginPath();
       ctx.arc(30, y + 15, 10, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = PALETTE.ink;
       ctx.font = 'bold 26px system-ui, sans-serif';
-      ctx.fillText(wrapLines(ctx, r.name, 380, 1)[0] ?? '', 52, y);
+      ctx.fillText(wrapLines(ctx, t.title || t.name || t.id, 420, 1)[0] ?? '', 52, y);
       ctx.font = '24px system-ui, sans-serif';
       ctx.fillStyle = PALETTE.inkSoft;
-      const when = r.running ? 'running now' : !r.enabled ? 'disabled' : r.next_run ? new Date(r.next_run).toLocaleString([], {
-        weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
-      }) : r.schedule;
-      ctx.fillText(wrapLines(ctx, when, 430, 1)[0] ?? '', 450, y + 2);
+      const when = formatTaskNextCheck(t, now, runs);
+      const who = t.member_name ? `${t.member_name} · ${when}` : when;
+      ctx.fillText(wrapLines(ctx, who, 400, 1)[0] ?? '', 485, y + 2);
     });
-    if (sorted.length > 6) {
+    if (active.length > 6) {
       ctx.fillStyle = '#6b7280';
       ctx.font = '22px system-ui, sans-serif';
-      ctx.fillText(`+${sorted.length - 6} more (click)`, 20, 334);
+      ctx.fillText(`+${active.length - 6} more (click)`, 20, 334);
     }
     texture.needsUpdate = true;
   }
@@ -2127,8 +2217,19 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     flyTo(f.position, f.target, instant);
   }
 
-  function focusPerson(id) {
-    const person = people.get(id);
+  function focusMember(id) {
+    const char = memberChars.get(id);
+    if (!char) return;
+    scene.updateMatrixWorld(true);
+    const at = new THREE.Vector3();
+    char.group.getWorldPosition(at);
+    at.y = 1.2;
+    flyTo({ x: at.x, y: at.y + 3.2, z: at.z + 6.5 }, at);
+    ui.open('member', id);
+  }
+
+  function focusAdHoc(id) {
+    const person = adHocPeople.get(id);
     if (!person) return;
     scene.updateMatrixWorld(true);
     const at = new THREE.Vector3();
@@ -2151,125 +2252,180 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
 
   // ---- Applying data -----------------------------------------------------------------------
   const state = {
-    tasks: [], runs: [], routines: [], duties: [], dots: [], dotHomeDuties: new Map(), projects: [], presence: [], events: [],
-    tasksError: null, dutiesError: null, dotsError: null,
-    dutiesSupported: ui.isDutiesSupported ? ui.isDutiesSupported() : true,
-    dotsSupported: ui.isDotsSupported ? ui.isDotsSupported() : true,
-    updated: null, error: null, hiddenZones: 0,
+    teams: [], members: [], tasks: [], recurringTasks: [], runs: [], projects: [], presence: [], events: [],
+    tasksError: null, teamsError: null,
+    updated: null, error: null, hiddenRooms: 0,
   };
   const MAX_EVENTS = 400; // the latest run events kept for signalsOf
 
   function applyData() {
-    const { tasks, runs, routines } = state;
+    const { teams, members, tasks, recurringTasks, runs } = state;
     const now = Date.now();
     const signals = signalsOf(state.events, now);
-    // Zones: one per repository in the run history and per routine project (planZones), in a stable
-    // order, whether anybody works there or not. Tasks only add to the open count of the sign.
     const projectNames = projectNamesOf(state.projects);
-    const plan = planZones({ runs, routines, sticky: [...zones.values()].map((z) => z.name), max: MAX_ZONES, projectNames });
-    state.hiddenZones = plan.hidden;
-    const info = new Map(plan.zones.map((z) => [z.key, { key: z.key, name: z.name, working: 0, open: 0, people: [] }]));
-    for (const task of tasks) {
-      const z = info.get(projectNameOf(task.project, projectNames, task.project_name).toLowerCase());
-      if (z && task.status !== 'done') z.open += 1;
-    }
-    const routineProject = new Map(routines.map((r) => [r.name, projectNameOf(r.project, projectNames, r.project_name)]));
-    for (const p of selectPeople(runs)) {
-      const z = info.get(zoneNameOf(p.run, routineProject, projectNames).toLowerCase());
-      if (!z) continue;
-      z.people.push(p);
-      if (p.state === 'working') z.working += 1;
-    }
-    const kept = [...info.values()];
-    const keptKeys = new Set(kept.map((z) => z.key));
-    for (const zone of [...zones.values()]) if (!keptKeys.has(zone.key)) removeZone(zone);
-    for (const z of kept) if (!zones.has(z.key)) zones.set(z.key, makeZone(z.key, z.name));
 
-    // Desks: everybody drawn has their own, kept between updates; the zone grows with its people.
-    const shown = new Map(); // run id -> {p, zone}
-    for (const z of kept) {
-      const zone = zones.get(z.key);
-      const seated = z.people.slice(0, MAX_DESKS);
-      const { seats, count } = assignSeats(zone.seats, seated.map((p) => p.run.id));
-      zone.seats = seats;
-      sizeZone(zone, Math.max(count, zone.desks.length)); // a zone never shrinks: nothing moves when somebody leaves
-      for (const p of seated) shown.set(p.run.id, { p, zone });
-      zone.sign.setSign(z.name, z.working, z.open);
-    }
-    for (const [id, person] of [...people]) {
-      const target = shown.get(id);
-      if (!target || person.zoneKey !== target.zone.key || person.desk !== target.zone.desks[target.zone.seats.get(id)]) removePerson(id);
-    }
-    for (const [id, { p, zone }] of shown) {
-      let person = people.get(id);
-      if (!person) {
-        const desk = zone.desks[zone.seats.get(id)];
-        if (!desk) continue;
-        person = makePerson(p);
-        person.zoneKey = zone.key;
-        person.desk = desk;
-        desk.runId = id;
-        desk.group.add(person.group);
-        people.set(id, person);
+    // One room per team (dimmed if paused), plus an optional independent Workspace area when needed.
+    const plan = planTeamRooms({
+      teams,
+      members,
+      runs,
+      recurringTasks,
+      oneOffTasks: tasks,
+      signals,
+      max: MAX_ROOMS,
+    });
+    state.hiddenRooms = plan.hidden;
+    const kept = plan.rooms;
+    const keptKeys = new Set(kept.map((r) => r.key));
+    for (const roomObj of [...rooms.values()]) if (!keptKeys.has(roomObj.key)) removeRoom(roomObj);
+    for (const r of kept) if (!rooms.has(r.key)) rooms.set(r.key, makeTeamRoom(r));
+
+    const targetMembers = new Map(); // member id -> {m, roomObj, mode: 'working'|'resting', deskIndex?, restIndex?}
+    const targetAdHoc = new Map(); // run id -> {p, roomObj, deskIndex}
+
+    for (const r of kept) {
+      const roomObj = rooms.get(r.key);
+      roomObj.data = r;
+      roomObj.name = r.name;
+      setRoomPaused(roomObj, r.paused);
+
+      // Desk occupants: working members first, then any ad-hoc running runs in this room.
+      const workingList = r.workingMembers.slice(0, MAX_DESKS);
+      const remainingDesks = Math.max(0, MAX_DESKS - workingList.length);
+      const adHocList = r.adHocPeople.slice(0, remainingDesks);
+      const deskOccupantKeys = [
+        ...workingList.map((m) => `member:${m.id}`),
+        ...adHocList.map((p) => `run:${p.run.id}`),
+      ];
+      const { seats, count } = assignSeats(roomObj.seats, deskOccupantKeys, 2);
+      roomObj.seats = seats;
+      const showRestArea = r.isTeam || r.members.length > 0;
+      sizeRoom(roomObj, Math.max(count, roomObj.desks.length), showRestArea);
+
+      // Rest-area occupants: resting members of this room (capped at MAX_REST_SLOTS).
+      const restingList = r.restingMembers.slice(0, MAX_REST_SLOTS);
+      const { seats: restSeats } = assignSeats(roomObj.restSeats, restingList.map((m) => m.id), 1);
+      roomObj.restSeats = restSeats;
+
+      for (const m of workingList) {
+        targetMembers.set(m.id, { m, roomObj, mode: 'working', deskIndex: seats.get(`member:${m.id}`) });
       }
-      updatePerson(person, p, zone, now);
-      setSignal(person, signals.get(id));
-      refreshPersonText(person, now);
+      for (const m of restingList) {
+        targetMembers.set(m.id, { m, roomObj, mode: 'resting', restIndex: restSeats.get(m.id) });
+      }
+      for (const p of adHocList) {
+        targetAdHoc.set(p.run.id, { p, roomObj, deskIndex: seats.get(`run:${p.run.id}`) });
+      }
+      roomObj.sign.setSign(r);
     }
 
-    // Layout: zones in rows, the room grows to fit them.
-    // Two zones per row (one on a portrait screen): a deeper, narrower floor fills a screen better
-    // than one long row.
+    // Remove members that disappeared or whose lead status changed (rebuild figure with/without lead crest).
+    for (const [id, char] of [...memberChars]) {
+      const target = targetMembers.get(id);
+      if (!target || char.lead !== target.m.lead) removeMemberChar(id);
+    }
+    // Remove ad-hoc people that finished or moved.
+    for (const [id, person] of [...adHocPeople]) {
+      const target = targetAdHoc.get(id);
+      if (!target || person.roomKey !== target.roomObj.key || person.desk !== target.roomObj.desks[target.deskIndex]) {
+        removeAdHocPerson(id);
+      }
+    }
+
+    // Place / update member characters (working at desks or resting in their room's rest area).
+    for (const [id, { m, roomObj, mode, deskIndex, restIndex }] of targetMembers) {
+      let char = memberChars.get(id);
+      if (!char) {
+        char = makeMemberChar(m);
+        memberChars.set(id, char);
+      }
+      char.m = m;
+      char.roomKey = roomObj.key;
+      char.roomName = roomObj.name;
+      if (mode === 'working') {
+        const desk = roomObj.desks[deskIndex];
+        if (!desk) continue;
+        if (char.desk !== desk || char.state !== 'working') {
+          releaseDesk(char);
+          char.desk = desk;
+          char.restSlot = null;
+          desk.occupantKey = char.hoverKey;
+          desk.group.add(char.group);
+          char.state = 'working';
+          poseWorking(char);
+        }
+      } else {
+        if (char.state !== 'resting' || char.restSlot !== restIndex || char.group.parent !== roomObj.restGroup) {
+          releaseDesk(char);
+          char.restSlot = restIndex;
+          roomObj.restGroup.add(char.group);
+          char.state = 'resting';
+          poseResting(char, restIndex);
+        }
+      }
+      setSignal(char, m.signal);
+      refreshMemberText(char, now);
+    }
+
+    // Place / update ad-hoc running agents.
+    for (const [id, { p, roomObj, deskIndex }] of targetAdHoc) {
+      let person = adHocPeople.get(id);
+      if (!person) {
+        const desk = roomObj.desks[deskIndex];
+        if (!desk) continue;
+        person = makeAdHocPerson(p);
+        person.roomKey = roomObj.key;
+        person.desk = desk;
+        desk.occupantKey = person.hoverKey;
+        desk.group.add(person.group);
+        adHocPeople.set(id, person);
+      }
+      person.p = p;
+      person.run = p.run;
+      person.roomName = roomObj.name;
+      if (person.state !== 'working') {
+        person.state = 'working';
+        poseWorking(person);
+      }
+      setSignal(person, signals.get(id));
+      refreshAdHocText(person, now);
+    }
+
+    // Layout: team rooms in centred rows, growing the office floor to fit.
     const perRow = camera.aspect < 0.9 ? 1 : 2;
-    const zoneGap = perRow > 1 ? 2.4 : 1.5;
-    const rowWidth = ZONE_W * perRow + (perRow - 1) * zoneGap;
-    const placed = layoutZones(kept.map((z) => ({ key: z.key, width: ZONE_W, depth: zones.get(z.key).depth })),
-      { startZ: ZONES_START_Z, gap: zoneGap, maxRowWidth: rowWidth });
+    const roomGap = perRow > 1 ? 2.4 : 1.5;
+    const rowWidth = ROOM_W * perRow + (perRow - 1) * roomGap;
+    const placed = layoutZones(kept.map((r) => ({ key: r.key, width: ROOM_W, depth: rooms.get(r.key).depth })),
+      { startZ: ZONES_START_Z, gap: roomGap, maxRowWidth: rowWidth });
     const size = roomSize(placed);
     layoutRoom(size.w, size.d);
-    // On landscape screens align the zone block under the whiteboard-to-CEO-office focal span so no
-    // empty corridor opens under the executive office.
     const focalCenter = (BOARD.x - BOARD.w / 2 + size.w / 2) / 2 + 0.1;
     const maxShift = Math.max(0, size.w / 2 - rowWidth / 2 - 1.5);
-    const zoneShiftX = perRow > 1 ? Math.max(-maxShift, Math.min(maxShift, focalCenter)) : 0;
-    const oddLastRow = perRow > 1 && kept.length > 0 && kept.length % perRow === 1;
-    kept.forEach((z, idx) => {
-      const zone = zones.get(z.key);
-      const at = placed.positions.get(z.key);
-      // When an odd last row has a companion break bay, align the lone zone to column 1 so the grid stays square.
-      const x = oddLastRow && idx === kept.length - 1 ? -rowWidth / 2 + ZONE_W / 2 : at.x;
-      zone.group.position.set(x + zoneShiftX, 0, at.z);
-    });
-    // Place the break bay in column 2 beside an odd last row on desktop so it integrates cleanly into
-    // the 2-column grid (directly under the second column); hidden on even grids and on portrait.
-    lounge.visible = oddLastRow;
-    if (lounge.visible) {
-      const lastZone = kept[kept.length - 1];
-      const lastPos = placed.positions.get(lastZone.key);
-      const lastDepth = zones.get(lastZone.key).depth;
-      lounge.position.set(zoneShiftX + rowWidth / 2 - ZONE_W / 2, 0, lastPos.z + lastDepth / 2);
+    const roomShiftX = perRow > 1 ? Math.max(-maxShift, Math.min(maxShift, focalCenter)) : 0;
+    for (const r of kept) {
+      const roomObj = rooms.get(r.key);
+      const at = placed.positions.get(r.key);
+      roomObj.group.position.set(at.x + roomShiftX, 0, at.z);
     }
     updateFrames(kept);
 
     updatePostits(tasks, projectNames);
-    updateCalendar(routines);
-    updateDutyMarkers();
-    updateDotMarker();
+    updateCalendar(recurringTasks, runs);
     applyCeos();
     updateHud();
   }
 
-  /** The boxes the camera can frame: the zones with people (or all zones), and the whole room. */
+  /** The boxes the camera can frame: the rooms with working people (or all rooms), and the whole office. */
   function updateFrames(kept) {
-    const zoneBox = (z) => {
-      const zone = zones.get(z.key);
-      const { x, z: zz } = zone.group.position;
+    const roomBox = (r) => {
+      const roomObj = rooms.get(r.key);
+      const { x, z: zz } = roomObj.group.position;
       return {
-        minX: x - ZONE_W / 2,
-        maxX: x + ZONE_W / 2,
+        minX: x - ROOM_W / 2,
+        maxX: x + ROOM_W / 2,
         minZ: zz,
-        maxZ: zz + zone.depth,
-        height: 2.6,
+        maxZ: zz + roomObj.depth,
+        height: 2.8,
       };
     };
     const unionOf = (boxes) => ({
@@ -2279,31 +2435,22 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       maxZ: Math.max(...boxes.map((b) => b.maxZ)),
       height: 3.4,
     });
-    const busy = kept.filter((z) => z.people.length);
-    if (busy.length) {
-      // Pass each busy zone, the back wall (board to rack) and the CEO suite separately so empty
-      // floor in front of the whiteboard never pushes the camera back.
-      const zoneBoxes = busy.map(zoneBox);
+    const busy = kept.filter((r) => r.workingCount > 0);
+    const activeRooms = busy.length ? busy : kept.filter((r) => !r.paused);
+    if (activeRooms.length) {
+      const roomBoxes = activeRooms.map(roomBox);
       const extras = [
         { minX: BOARD.x - BOARD.w / 2, maxX: room.w / 2 - SUITE_W, minZ: BACK_Z, maxZ: 1.2, height: BOARD_TOP },
         { minX: room.w / 2 - SUITE_W, maxX: room.w / 2, minZ: BACK_Z, maxZ: SUITE_D, height: 4.5 },
       ];
-      if (lounge.visible) {
-        extras.push({
-          minX: lounge.position.x - 4.7, maxX: lounge.position.x + 4.7, minZ: lounge.position.z - 2.6, maxZ: lounge.position.z + 2.6, height: 1.4,
-        });
-      }
-      frames.busy = [...zoneBoxes, ...extras];
-      const u = unionOf(zoneBoxes);
+      frames.busy = [...roomBoxes, ...extras];
+      const u = unionOf(roomBoxes);
       frames.busyPortrait = [u, { minX: u.minX, maxX: u.maxX, minZ: BACK_Z, maxZ: BACK_Z, height: WALL_H }];
     } else {
       frames.busy = null;
       frames.busyPortrait = null;
     }
-    // The whole room: floor and the three walls (8 high, 0.4 thick); the executive office is inside it.
     frames.all = wholeBox(room, { wallH: WALL_H });
-    // At load: the zones with people, or the whole room if nobody works. Later, only while nobody has
-    // moved the camera and what it shows (the view or its box) changes.
     const view = frames.busy ? initialView(busy.length) : 'all';
     const key = `${view}${JSON.stringify(frames[view])}`;
     if (key !== framedKey && (!framedKey || !userMoved)) {
@@ -2313,72 +2460,86 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }
 
   // ---- HUD ---------------------------------------------------------------------------------
-  const timeSpans = new Map(); // run id -> span with the elapsed time in the "working now" list
+  const timeSpans = new Map(); // hoverKey -> { span, startedAt }
 
   function updateHud() {
-    const working = [...people.values()].filter((person) => person.state === 'working')
-      .sort((a, b) => parseTime(a.run.started_at) - parseTime(b.run.started_at));
-    const open = state.tasks.filter((t) => t.status !== 'done').length;
+    const workingEntries = [
+      ...[...memberChars.values()]
+        .filter((c) => c.state === 'working' && c.m.activeRun)
+        .map((c) => ({
+          hoverKey: c.hoverKey,
+          startedAt: c.m.activeRun.started_at,
+          label: `${c.m.lead ? '★ ' : ''}${c.m.name} · ${c.roomName}`,
+          signal: c.signal,
+          onClick: () => focusMember(c.id),
+        })),
+      ...[...adHocPeople.values()]
+        .map((p) => ({
+          hoverKey: p.hoverKey,
+          startedAt: p.run.started_at,
+          label: `${p.p.label} · ${p.run.repo || p.roomName}`,
+          signal: p.signal,
+          onClick: () => focusAdHoc(p.id),
+        })),
+    ].sort((a, b) => parseTime(a.startedAt) - parseTime(b.startedAt));
+
+    const open = state.tasks.filter((t) => t.status !== 'done' && t.status !== 'retired').length;
     const stale = state.tasks.filter((t) => isTaskStale(t)).length;
     const running = state.runs.filter((r) => r.status === 'running' && !r.dry_run).length;
-    const sceneDuties = state.dutiesSupported ? selectSceneDuties(state.duties, { max: state.duties.length || MAX_DUTY_MARKERS }).items : [];
-    const activeDuties = sceneDuties.length;
-    const waitingDuties = sceneDuties.filter((item) => item.status.waiting);
-    const attentionDuties = sceneDuties.filter((item) => item.pulsing);
-    const dutyPart = state.dutiesSupported
-      ? ` · ${activeDuties} active dut${activeDuties === 1 ? 'y' : 'ies'}${waitingDuties.length ? ` (${waitingDuties.length} waiting)` : ''}`
-      : '';
+    const activeRecurring = state.recurringTasks.filter((t) => t.status !== 'done' && t.status !== 'retired');
+    const waitingTasks = activeRecurring.filter((t) => taskStatusOf(t).waiting);
+    const pendingProposals = state.teams.flatMap((t) => (Array.isArray(t.proposals) ? t.proposals : [])
+      .filter((p) => p && (!p.status || p.status === 'pending'))
+      .map((p) => ({ ...p, teamId: t.id, teamName: t.name })));
+
     const legend = Object.entries(STATUS_COLORS).filter(([s]) => s !== 'skipped').map(([status, color]) => {
-      const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
-      dot.style.background = color;
-      return el('span', {}, dot, STATUS_TEXT[status]);
+      const pip = el('span', { class: 'pip', 'aria-hidden': 'true' });
+      pip.style.background = color;
+      return el('span', {}, pip, STATUS_TEXT[status]);
     });
     hudStatus.replaceChildren(...presentChildren([
-      el('div', { text: `${running} working · ${open} open task${open === 1 ? '' : 's'} · ${stale} stale · ${state.routines.length} routine${state.routines.length === 1 ? '' : 's'}${dutyPart}` }),
-      state.hiddenZones ? el('div', { text: `${state.hiddenZones} more project(s) not shown` }) : null,
+      el('div', {
+        text: `${running} working · ${state.teams.length} team${state.teams.length === 1 ? '' : 's'} · ${open} open task${open === 1 ? '' : 's'} · ${stale} stale · ${activeRecurring.length} recurring`,
+      }),
+      state.hiddenRooms ? el('div', { text: `${state.hiddenRooms} more room(s) not shown` }) : null,
       state.tasksError ? el('div', { text: `Tasks: ${state.tasksError}` }) : null,
-      state.dutiesError ? el('div', { text: `Duties: ${state.dutiesError}` }) : null,
-      state.dotsError ? el('div', { text: `Dots: ${state.dotsError}` }) : null,
+      state.teamsError ? el('div', { text: `Teams: ${state.teamsError}` }) : null,
       el('div', { text: state.error ? `Update failed: ${state.error}` : `Updated ${state.updated ? state.updated.toLocaleTimeString() : '…'}` }),
       el('div', { class: 'legend' }, legend),
-      el('div', { class: 'hint', text: 'Drag to orbit · scroll to zoom · hover or click any item.' }),
+      el('div', { class: 'hint', text: 'Drag to orbit · scroll to zoom · hover or click any room, member or item.' }),
     ]));
-    const pulse = dotMarker.pulse;
-    hudDots.hidden = !(state.dotsSupported && pulse.visible && pulse.pulsing);
-    hudDots.replaceChildren(...presentChildren(hudDots.hidden ? [] : [
-      (() => {
-        const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
-        dot.style.background = pulse.tone === 'waiting' ? STATUS_COLORS.issues : STATUS_COLORS.running;
-        const mark = pulse.tone === 'waiting'
-          ? el('span', { class: 'signal', text: '?', title: pulse.subtitle })
-          : el('span', { class: 'time', text: pulse.subtitle });
-        if (pulse.tone === 'waiting') mark.style.color = STATUS_COLORS.issues;
+
+    const attentionItems = [
+      ...waitingTasks.map((t) => {
+        const pip = el('span', { class: 'pip', 'aria-hidden': 'true' });
+        pip.style.background = STATUS_COLORS.issues;
+        const mark = el('span', { class: 'signal', text: '?', title: 'Waiting for reply' });
+        mark.style.color = STATUS_COLORS.issues;
         return el('button', {
           type: 'button',
           class: 'who',
-          onclick: () => (pulse.targetDotId ? ui.open('dot', pulse.targetDotId) : ui.open('dots')),
-        }, dot, el('span', { text: truncate(pulse.label, 26) }), mark);
-      })(),
-    ]));
-    hudDuties.hidden = !attentionDuties.length;
-    hudDuties.replaceChildren(...presentChildren(attentionDuties.map((item) => {
-      const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
-      dot.style.background = item.tone === 'waiting' ? STATUS_COLORS.issues : STATUS_COLORS.running;
-      const mark = item.tone === 'waiting'
-        ? el('span', { class: 'signal', text: '?', title: 'Waiting for reply' })
-        : el('span', { class: 'time', text: 'running' });
-      if (item.tone === 'waiting') mark.style.color = STATUS_COLORS.issues;
-      return el('button', {
-        type: 'button',
-        class: 'who',
-        onclick: () => ui.open('duty', item.id),
-      }, dot, el('span', { text: `Duty · ${truncate(item.title, 26)}` }), mark);
-    })));
+          onclick: () => ui.open('task', t.id),
+        }, pip, el('span', { text: `Task · ${truncate(t.title || t.name || t.id, 24)}` }), mark);
+      }),
+      ...pendingProposals.map((p) => {
+        const pip = el('span', { class: 'pip', 'aria-hidden': 'true' });
+        pip.style.background = STATUS_COLORS.issues;
+        const mark = el('span', { class: 'time', text: 'proposal' });
+        return el('button', {
+          type: 'button',
+          class: 'who',
+          onclick: () => ui.open('team', p.teamId),
+        }, pip, el('span', { text: `${truncate(p.member_name || p.teamName, 24)}` }), mark);
+      }),
+    ];
+    hudAttention.hidden = !attentionItems.length;
+    hudAttention.replaceChildren(...presentChildren(attentionItems));
+
     hudCeos.hidden = !ceoList.length;
     hudCeos.replaceChildren(...presentChildren([
       ...ceoList.map((c) => {
-        const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
-        dot.style.background = c.state === 'busy' ? STATUS_COLORS.running : STATUS_COLORS.skipped;
+        const pip = el('span', { class: 'pip', 'aria-hidden': 'true' });
+        pip.style.background = c.state === 'busy' ? STATUS_COLORS.running : STATUS_COLORS.skipped;
         return el('button', {
           type: 'button',
           class: 'who ceo',
@@ -2387,35 +2548,36 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
           onmouseleave: () => setHighlight(null),
           onfocus: () => setHighlight(c.session),
           onblur: () => setHighlight(null),
-        }, dot, el('span', { text: ceoHudLine(c) }));
+        }, pip, el('span', { text: ceoHudLine(c) }));
       }),
       ceoHidden ? el('div', { class: 'muted', text: `+${ceoHidden} more session(s) not drawn` }) : null,
     ]));
+
     timeSpans.clear();
     const now = Date.now();
-    hudWorking.replaceChildren(...presentChildren(working.length
-      ? working.map((person) => {
-        const dot = el('span', { class: 'dot', 'aria-hidden': 'true' });
-        dot.style.background = STATUS_COLORS.running;
-        const time = el('span', { class: 'time', text: formatElapsed(now - parseTime(person.run.started_at)) });
-        timeSpans.set(person.id, time);
-        const style = person.signal ? SIGNAL_STYLE[person.signal.kind] : null;
+    hudWorking.replaceChildren(...presentChildren(workingEntries.length
+      ? workingEntries.map((entry) => {
+        const pip = el('span', { class: 'pip', 'aria-hidden': 'true' });
+        pip.style.background = STATUS_COLORS.running;
+        const time = el('span', { class: 'time', text: formatElapsed(now - parseTime(entry.startedAt)) });
+        timeSpans.set(entry.hoverKey, { span: time, startedAt: entry.startedAt });
+        const style = entry.signal ? SIGNAL_STYLE[entry.signal.kind] : null;
         let mark = null;
         if (style) {
-          mark = el('span', { class: 'signal', text: style.mark, title: `${style.text}: ${person.signal.message}` });
+          mark = el('span', { class: 'signal', text: style.mark, title: `${style.text}: ${entry.signal.message}` });
           mark.style.color = style.color;
-          dot.style.background = style.color;
+          pip.style.background = style.color;
         }
         return el('button', {
           type: 'button',
           class: 'who',
-          onclick: () => focusPerson(person.id),
-          onmouseenter: () => setHoveredPerson(person.id),
-          onmouseleave: () => setHoveredPerson(null),
-          onfocus: () => setHoveredPerson(person.id),
-          onblur: () => setHoveredPerson(null),
+          onclick: entry.onClick,
+          onmouseenter: () => setHoveredChar(entry.hoverKey),
+          onmouseleave: () => setHoveredChar(null),
+          onfocus: () => setHoveredChar(entry.hoverKey),
+          onblur: () => setHoveredChar(null),
         },
-        dot, el('span', { text: `${person.p.label} · ${person.run.repo || person.zoneName}` }), mark, time);
+        pip, el('span', { text: entry.label }), mark, time);
       })
       : [el('div', { class: 'muted', text: 'Nobody is working.' })]));
   }
@@ -2424,10 +2586,12 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   function tick() {
     if (document.hidden) return;
     const now = Date.now();
-    for (const person of people.values()) refreshPersonText(person, now);
-    for (const [id, span] of timeSpans) {
-      const person = people.get(id);
-      if (person) span.textContent = formatElapsed(now - parseTime(person.run.started_at));
+    for (const char of memberChars.values()) {
+      if (char.state === 'working') refreshMemberText(char, now);
+    }
+    for (const person of adHocPeople.values()) refreshAdHocText(person, now);
+    for (const { span, startedAt } of timeSpans.values()) {
+      span.textContent = formatElapsed(now - parseTime(startedAt));
     }
   }
   const tickTimer = setInterval(() => {
@@ -2454,17 +2618,36 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     again = false;
     try {
       const since = state.events.length ? state.events[state.events.length - 1].id : 0;
-      const [tasks, runs, routines, projects, presence, events, duties, dotData] = await Promise.all([
+      const [teams, members, tasks, recurringTasks, runs, projects, presence, events] = await Promise.all([
+        api('GET', '/teams').then(async (list) => {
+          state.teamsError = null;
+          const arr = Array.isArray(list) ? list : [];
+          ui.setTeamsState?.(arr);
+          const views = await Promise.all(arr.slice(0, 20).map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
+          const viewMap = new Map(views.map((v) => [v.id, v]));
+          return arr.map((t) => viewMap.get(t.id) ?? t);
+        }).catch((err) => {
+          if (err instanceof Unauthorized) throw err;
+          state.teamsError = err.message;
+          return state.teams;
+        }),
+        api('GET', '/members').catch((err) => {
+          if (err instanceof Unauthorized) throw err;
+          return state.members;
+        }),
         api('GET', `/tasks?done_since=${localDateParam()}`).then((list) => {
           state.tasksError = null;
-          return list;
+          return Array.isArray(list) ? list : [];
         }).catch((err) => {
           if (err instanceof Unauthorized) throw err;
           state.tasksError = err.message;
           return [];
         }),
+        api('GET', '/tasks?recurring=true').then((list) => (Array.isArray(list) ? list : [])).catch((err) => {
+          if (err instanceof Unauthorized) throw err;
+          return state.recurringTasks;
+        }),
         api('GET', '/runs?limit=100'),
-        api('GET', '/routines'),
         api('GET', '/projects'),
         api('GET', '/presence').catch((err) => {
           if (err instanceof Unauthorized) throw err;
@@ -2474,72 +2657,12 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
           if (err instanceof Unauthorized) throw err;
           return []; // without events, nobody signals
         }),
-        state.dutiesSupported
-          ? api('GET', '/duties').then(async (list) => {
-            state.dutiesError = null;
-            const arr = (Array.isArray(list) ? list : []).filter((d) => d && !isHomeDuty(d));
-            const active = sortDuties(arr).filter((d) => d?.status === 'active').slice(0, MAX_DUTY_MARKERS);
-            if (!active.length) return arr;
-            const details = new Map();
-            await Promise.all(active.map(async (d) => {
-              try {
-                details.set(d.id, await api('GET', `/duties/${encodeURIComponent(d.id)}`));
-              } catch {
-                // keep the list entry if one detail lookup fails
-              }
-            }));
-            return arr.map((d) => {
-              const full = details.get(d.id);
-              return full ? { ...d, runs: full.runs, messages: full.messages } : d;
-            });
-          }).catch((err) => {
-            if (err instanceof Unauthorized) throw err;
-            if (isDutiesApiMissing(err)) {
-              state.dutiesSupported = false;
-              state.dutiesError = null;
-              ui.setDutiesSupported?.(false);
-              return [];
-            }
-            state.dutiesError = err.message;
-            return state.duties;
-          })
-          : Promise.resolve([]),
-        state.dotsSupported
-          ? api('GET', '/dots').then(async (list) => {
-            state.dotsError = null;
-            const arr = Array.isArray(list) ? list : [];
-            ui.setDotsState?.(true, arr);
-            const homeDuties = new Map();
-            const targets = arr.slice(0, 5);
-            const views = new Map();
-            await Promise.all(targets.map(async (d) => {
-              const [view, home] = await Promise.all([
-                api('GET', `/dots/${encodeURIComponent(d.id)}`).catch(() => null),
-                d.home_duty_id ? api('GET', `/duties/${encodeURIComponent(d.home_duty_id)}`).catch(() => null) : Promise.resolve(null),
-              ]);
-              if (view) views.set(d.id, view);
-              if (home) homeDuties.set(d.id, home);
-            }));
-            const enriched = arr.map((d) => views.get(d.id) ?? d);
-            return { dots: enriched, homeDuties };
-          }).catch((err) => {
-            if (err instanceof Unauthorized) throw err;
-            if (isDotsApiMissing(err)) {
-              state.dotsSupported = false;
-              state.dotsError = null;
-              ui.setDotsState?.(false, []);
-              return { dots: [], homeDuties: new Map() };
-            }
-            state.dotsError = err.message;
-            return { dots: state.dots, homeDuties: state.dotHomeDuties };
-          })
-          : Promise.resolve({ dots: [], homeDuties: new Map() }),
       ]);
       if (stopped) return;
       const allEvents = [...state.events, ...(Array.isArray(events) ? events : [])].slice(-MAX_EVENTS);
       Object.assign(state, {
-        tasks, runs, routines, duties, dots: dotData.dots, dotHomeDuties: dotData.homeDuties,
-        projects, presence, events: allEvents, updated: new Date(), error: null,
+        teams, members, tasks, recurringTasks, runs, projects, presence, events: allEvents,
+        updated: new Date(), error: null,
       });
       applyData();
     } catch (err) {
@@ -2579,22 +2702,62 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
     return null;
   }
 
-  function showTip(person, event) {
-    const { run } = person;
-    const started = parseTime(run.started_at);
-    tip.replaceChildren(...presentChildren([
-      el('div', { class: 'tip-title', text: `${person.p.label} (${run.kind}) · ${run.repo || person.zoneName}` }),
-      run.task ? el('div', { text: truncate(run.task, 240) }) : null,
-      run.summary && person.state !== 'working' ? el('div', { text: truncate(run.summary, 160) }) : null,
-      el('div', { class: 'tip-muted', text: `${STATUS_TEXT[run.status] ?? run.status}${Number.isNaN(started) ? '' : ` · started ${new Date(started).toLocaleTimeString()}`}` }),
-      run.tool ? el('div', { class: 'tip-muted', text: `${run.tool}:${run.model}` }) : null,
-    ]));
+  function placeTip(event) {
     tip.hidden = false;
     const rect = root.getBoundingClientRect();
     const x = Math.min(event.clientX - rect.left + 16, rect.width - tip.offsetWidth - 8);
     const y = Math.min(event.clientY - rect.top + 16, rect.height - tip.offsetHeight - 8);
     tip.style.left = `${Math.max(8, x)}px`;
     tip.style.top = `${Math.max(8, y)}px`;
+  }
+
+  function showMemberTip(char, event) {
+    const { m } = char;
+    const started = m.activeRun ? parseTime(m.activeRun.started_at) : Number.NaN;
+    const statusLine = m.state === 'working' && m.activeRun
+      ? `Working (${formatElapsed(Date.now() - started)}) · ${m.activeRun.kind}: ${truncate(m.currentWork || m.activeRun.name, 140)}`
+      : m.paused
+        ? 'Paused · resting'
+        : `Resting${m.openTasksCount ? ` · ${m.openTasksCount} open task${m.openTasksCount === 1 ? '' : 's'}` : ''}`;
+    tip.replaceChildren(...presentChildren([
+      el('div', { class: 'tip-title', text: `${m.lead ? '★ ' : ''}${m.name}${m.lead ? ' (Lead)' : ''} · ${char.roomName}` }),
+      el('div', { class: 'tip-muted', text: `Role: ${m.role || 'none'}` }),
+      el('div', { text: statusLine }),
+      m.activeRun?.tool ? el('div', { class: 'tip-muted', text: `${m.activeRun.tool}:${m.activeRun.model}` }) : null,
+      m.lastRunSummary
+        ? el('div', { class: 'tip-muted', text: `Last run: ${truncate(m.lastRunSummary, 160)}` })
+        : el('div', { class: 'tip-muted', text: 'Last run: none yet' }),
+      el('div', { class: 'tip-muted', text: 'Click for member details & messages.' }),
+    ]));
+    placeTip(event);
+  }
+
+  function showAdHocTip(person, event) {
+    const { run } = person;
+    const started = parseTime(run.started_at);
+    tip.replaceChildren(...presentChildren([
+      el('div', { class: 'tip-title', text: `${person.p.label} (${run.kind}) · ${run.repo || person.roomName}` }),
+      run.task ? el('div', { text: truncate(run.task, 240) }) : null,
+      el('div', { class: 'tip-muted', text: `${STATUS_TEXT[run.status] ?? run.status}${Number.isNaN(started) ? '' : ` · started ${new Date(started).toLocaleTimeString()}`}` }),
+      run.tool ? el('div', { class: 'tip-muted', text: `${run.tool}:${run.model}` }) : null,
+    ]));
+    placeTip(event);
+  }
+
+  function showTeamTip(roomObj, event) {
+    const r = roomObj.data;
+    if (!r) { tip.hidden = true; return; }
+    tip.replaceChildren(...presentChildren([
+      el('div', { class: 'tip-title', text: `${r.name}${r.paused ? ' (Paused)' : ''}` }),
+      r.goal ? el('div', { text: truncate(r.goal, 180) }) : null,
+      r.metricText ? el('div', { text: r.metricText }) : null,
+      el('div', {
+        class: 'tip-muted',
+        text: `${r.workingCount} working · ${r.restingMembers.length} resting${r.openTasksCount ? ` · ${r.openTasksCount} open tasks` : ''}`,
+      }),
+      el('div', { class: 'tip-muted', text: 'Click to open team activity.' }),
+    ]));
+    placeTip(event);
   }
 
   function showCeoTip(f, event) {
@@ -2608,57 +2771,7 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       f.c.cwd ? el('div', { class: 'tip-muted', text: f.c.cwd }) : null,
       el('div', { class: 'tip-muted', text: 'Click for its agents and events.' }),
     ]));
-    tip.hidden = false;
-    const rect = root.getBoundingClientRect();
-    const x = Math.min(event.clientX - rect.left + 16, rect.width - tip.offsetWidth - 8);
-    const y = Math.min(event.clientY - rect.top + 16, rect.height - tip.offsetHeight - 8);
-    tip.style.left = `${Math.max(8, x)}px`;
-    tip.style.top = `${Math.max(8, y)}px`;
-  }
-
-  function showDutyTip(marker, event) {
-    const { item } = marker;
-    const { duty } = item;
-    const info = dutyStatusOf(duty);
-    const summary = dutyLastRunSummary(duty);
-    const nextText = formatDutyNextCheck(duty, Date.now());
-    tip.replaceChildren(...presentChildren([
-      el('div', { class: 'tip-title', text: truncate(item.title, 80) }),
-      el('div', { text: `${info.label}${item.running ? ' · running now' : ''} · ${duty.mode} mode` }),
-      el('div', { class: 'tip-muted', text: `Next check: ${nextText}` }),
-      summary ? el('div', { class: 'tip-muted', text: truncate(summary, 140) }) : null,
-      el('div', { class: 'tip-muted', text: 'Click to open duty.' }),
-    ]));
-    tip.hidden = false;
-    const rect = root.getBoundingClientRect();
-    const x = Math.min(event.clientX - rect.left + 16, rect.width - tip.offsetWidth - 8);
-    const y = Math.min(event.clientY - rect.top + 16, rect.height - tip.offsetHeight - 8);
-    tip.style.left = `${Math.max(8, x)}px`;
-    tip.style.top = `${Math.max(8, y)}px`;
-  }
-
-  function showDotTip(event) {
-    const pulse = dotMarker.pulse;
-    if (!pulse.visible) {
-      tip.hidden = true;
-      return;
-    }
-    const parts = [];
-    if (pulse.answering) parts.push('answering now');
-    if (pulse.waitingCount) parts.push(`${pulse.waitingCount} needs you`);
-    if (pulse.runningCount) parts.push(`${pulse.runningCount} in progress`);
-    if (!parts.length) parts.push(pulse.activeCount ? `${pulse.activeCount} active` : 'ready');
-    tip.replaceChildren(...presentChildren([
-      el('div', { class: 'tip-title', text: pulse.label }),
-      el('div', { text: parts.join(' · ') }),
-      el('div', { class: 'tip-muted', text: 'Click to open.' }),
-    ]));
-    tip.hidden = false;
-    const rect = root.getBoundingClientRect();
-    const x = Math.min(event.clientX - rect.left + 16, rect.width - tip.offsetWidth - 8);
-    const y = Math.min(event.clientY - rect.top + 16, rect.height - tip.offsetHeight - 8);
-    tip.style.left = `${Math.max(8, x)}px`;
-    tip.style.top = `${Math.max(8, y)}px`;
+    placeTip(event);
   }
 
   const onPointerDown = (event) => {
@@ -2687,23 +2800,23 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       hoverFrame = 0;
       const pick = pickAt(event);
       renderer.domElement.style.cursor = pick ? 'pointer' : 'grab';
-      const person = pick?.type === 'run' ? people.get(pick.id) : null;
+      const memberChar = pick?.type === 'member' ? memberChars.get(pick.id) : null;
+      const adHoc = pick?.type === 'run' ? adHocPeople.get(pick.id) : null;
+      const teamRoom = pick?.type === 'team' ? rooms.get(`team:${pick.id}`) : null;
       const ceo = pick?.type === 'ceo' ? ceos.get(pick.id) : null;
-      const dutyMarker = pick?.type === 'duty' ? dutyMarkers.get(pick.id) : null;
-      const isDotPick = pick?.type === 'dot' || pick?.type === 'dots';
-      if (person) showTip(person, event);
+      if (memberChar) showMemberTip(memberChar, event);
+      else if (adHoc) showAdHocTip(adHoc, event);
       else if (ceo) showCeoTip(ceo, event);
-      else if (dutyMarker) showDutyTip(dutyMarker, event);
-      else if (isDotPick) showDotTip(event);
+      else if (teamRoom) showTeamTip(teamRoom, event);
       else tip.hidden = true;
-      setHoveredPerson(person ? person.id : null);
+      setHoveredChar(memberChar ? memberChar.hoverKey : (adHoc ? adHoc.hoverKey : null));
       const marked = ceo ? ceo.c.session : null;
       if (marked !== highlighted) setHighlight(marked);
     });
   };
   const onPointerLeave = () => {
     tip.hidden = true;
-    setHoveredPerson(null);
+    setHoveredChar(null);
     setHighlight(null);
   };
   const onKey = (event) => {
@@ -2779,45 +2892,62 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       if (k >= 1) fly = null;
     }
     if (!reducedMotion) {
-      for (const person of people.values()) {
-        const ph = person.phase;
-        const [left, right] = person.arms;
-        if (person.signal && person.signal.kind !== 'note') {
-          // Asking or blocked: right arm stretched high and outward, waving to catch attention.
-          person.body.position.y = -0.28;
+      const animateWorking = (char) => {
+        const ph = char.phase;
+        const [left, right] = char.arms;
+        if (char.signal && char.signal.kind !== 'note') {
+          char.body.position.y = -0.28;
           left.shoulder.rotation.x = 0.5;
           left.elbow.rotation.x = 1.0;
           right.shoulder.rotation.x = 3.05;
           right.shoulder.rotation.z = 0.62 + Math.sin(t * 6 + ph) * 0.22;
           right.elbow.rotation.x = 0.04;
           right.elbow.rotation.z = Math.sin(t * 6 + ph - 0.5) * 0.25;
-          person.headPivot.rotation.x = -0.18;
-          person.headPivot.rotation.y = Math.sin(t * 1.1 + ph) * 0.45;
-          person.body.rotation.x = -0.06;
+          char.headPivot.rotation.x = -0.18;
+          char.headPivot.rotation.y = Math.sin(t * 1.1 + ph) * 0.45;
+          char.body.rotation.x = -0.06;
         } else {
-          // Typing: forearms tap, the head follows the screen, the body breathes. Now and then (every
-          // ~30 s, for 3 s) a stretch: leaning back with the arms up.
           const stretch = briefPulse((t + ph * 7) % 31, 26, 3);
-          person.body.position.y = -0.34;
+          char.body.position.y = -0.34;
           right.shoulder.rotation.z = 0;
           right.elbow.rotation.z = 0;
           left.shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph) * 0.04 * (1 - stretch) - stretch * 3.2;
           right.shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph + 2) * 0.04 * (1 - stretch) - stretch * 3.2;
           left.elbow.rotation.x = (1.0 + Math.sin(t * 17 + ph) * 0.14) * (1 - stretch * 0.7);
           right.elbow.rotation.x = (1.0 + Math.sin(t * 15 + ph + 1) * 0.14) * (1 - stretch * 0.7);
-          person.headPivot.rotation.x = 0.12 + Math.sin(t * 1.3 + ph) * 0.05 - stretch * 0.4;
-          person.headPivot.rotation.y = Math.sin(t * 0.7 + ph) * 0.12;
-          person.body.rotation.x = 0.08 + Math.sin(t * 2 + ph) * 0.015 - stretch * 0.2;
+          char.headPivot.rotation.x = 0.12 + Math.sin(t * 1.3 + ph) * 0.05 - stretch * 0.4;
+          char.headPivot.rotation.y = Math.sin(t * 0.7 + ph) * 0.12;
+          char.body.rotation.x = 0.08 + Math.sin(t * 2 + ph) * 0.015 - stretch * 0.2;
         }
-        if (person.mark.visible) {
-          person.mark.position.y = MARK_Y + Math.sin(t * 2.8 + ph) * 0.1;
-          person.mark.rotation.y = t * 1.8;
+        if (char.mark.visible) {
+          char.mark.position.y = MARK_Y + Math.sin(t * 2.8 + ph) * 0.1;
+          char.mark.rotation.y = t * 1.8;
         }
-        if (person.signalHalo.visible) {
+        if (char.signalHalo.visible) {
           const pulse = 1 + Math.sin(t * 4.5 + ph) * 0.1;
-          person.signalHalo.scale.setScalar(pulse);
+          char.signalHalo.scale.setScalar(pulse);
+        }
+        if (char.leadCrest) {
+          char.leadCrest.rotation.y = t * 1.1 + ph;
+          char.leadCrest.position.y = 2.38 + Math.sin(t * 2 + ph) * 0.04;
+        }
+      };
+      for (const char of memberChars.values()) {
+        if (char.state === 'working') {
+          animateWorking(char);
+        } else {
+          // Resting in the rest area: calm breathing and gentle look-around.
+          const ph = char.phase;
+          char.headPivot.rotation.y = Math.sin(t * 0.35 + ph) * 0.32;
+          char.headPivot.rotation.x = Math.sin(t * 0.5 + ph) * 0.04;
+          char.body.rotation.x = Math.sin(t * 1.1 + ph) * 0.014;
+          if (char.leadCrest) {
+            char.leadCrest.rotation.y = t * 0.8 + ph;
+            char.leadCrest.position.y = 2.38 + Math.sin(t * 1.8 + ph) * 0.03;
+          }
         }
       }
+      for (const person of adHocPeople.values()) animateWorking(person);
       for (const plant of plants) {
         plant.rotation.z = Math.sin(t * 0.7 + plant.userData.phase) * 0.025;
         plant.rotation.x = Math.sin(t * 0.5 + plant.userData.phase * 2) * 0.02;
@@ -2826,7 +2956,6 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       for (const f of ceos.values()) {
         const ph = f.phase;
         if (f.c.state === 'busy') {
-          // Typing, and looking out over the office from time to time.
           f.arms[0].shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph) * 0.04;
           f.arms[1].shoulder.rotation.x = 0.5 + Math.sin(t * 9 + ph + 2) * 0.04;
           f.arms[0].elbow.rotation.x = 1.0 + Math.sin(t * 17 + ph) * 0.14;
@@ -2835,31 +2964,11 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
           f.headPivot.rotation.y = Math.sin(t * 0.45 + ph) * 0.5;
           f.body.rotation.x = 0.05 + Math.sin(t * 2 + ph) * 0.015;
         } else {
-          // Standing by the window: breathing, a slow look around.
           f.headPivot.rotation.y = Math.sin(t * 0.3 + ph) * 0.3;
           f.body.rotation.x = Math.sin(t * 1.2 + ph) * 0.012;
         }
       }
       mat.halo.opacity = 0.5 + Math.sin(t * 5) * 0.25;
-      for (const marker of dutyMarkers.values()) {
-        if (!marker.item.pulsing) continue;
-        const ph = marker.phase;
-        marker.beacon.position.y = 0.44 + Math.sin(t * 3.2 + ph) * 0.055;
-        marker.beacon.rotation.y = t * 1.5;
-        marker.ring.scale.setScalar(0.26 * (1 + Math.sin(t * 4.2 + ph) * 0.16));
-      }
-      if (dotMarker.group.visible) {
-        if (dotMarker.pulse.pulsing) {
-          const y = 1.38 + Math.sin(t * 3.4) * 0.08;
-          dotMarker.orb.position.y = y;
-          dotMarker.orb.scale.setScalar(1 + Math.sin(t * 4.4) * 0.08);
-          dotMarker.orbit.position.y = y;
-          dotMarker.orbit.rotation.z = t * 1.4;
-          dotMarker.ring.scale.setScalar(0.55 * (1 + Math.sin(t * 4.2) * 0.18));
-        } else {
-          dotMarker.orbit.rotation.z = t * 0.3;
-        }
-      }
       for (const texture of codeTextures) texture.offset.y -= dt * 0.06;
       rackLights.forEach((light, i) => { light.visible = Math.sin(t * (2 + i * 0.7) + i) > -0.6; });
     }
@@ -2914,8 +3023,6 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   cleanups.push(ui.onChange(() => poll()));
   drawBoardHeader({});
   updateCalendar([]);
-  updateDutyMarkers();
-  updateDotMarker();
   updateHud();
   if (!document.hidden) startLoop();
   poll();

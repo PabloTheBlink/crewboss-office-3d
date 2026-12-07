@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0
+
+- Port the 3D office and web panels to crewboss 0.4 breaking APIs (`/api/teams`, `/api/members`, unified `/api/tasks`, `/api/runs`, `/api/watches`, `/api/proposals`) and remove all pre-0.4 concepts and endpoints.
+- Render one room per team (dimmed when paused), labelled with the team name, goal, and headline metric (latest vs previous from the team's metric watch).
+- Render each team member as a persistent character inside their team's room with the lead marked visually: seated and typing at a desk when running any `task`/`member`/`team`/`agent` run with their `member_id`, and resting in their room's rest area otherwise. Hovering or clicking a member shows their role, current work, and last run summary.
+- Add Team Activity View (`/api/teams/:id`, `/api/teams/:id/messages`) with goal, metric latest vs previous, members list, pending role proposals (approve/reject), watches, conversation with `thinking…` indicator, and activity sections (**Needs you**, **In progress**, **Keeping an eye on**, **Paused & done**).
+- Add Members & Agents panel (`/api/members`, `/api/members/:id`, `/api/members/:id/messages`, `/api/personas`, `POST /api/runs`) and unify one-off and recurring tasks under `/api/tasks` (mapping wall calendar and Recurring panel to `GET /api/tasks?recurring=true`).
+- Update Runs views to support `agent|task|team|member` kinds, `member_id`, and `ended_at`.
+
 ## 0.3.0
 
 - Add Dot activity view panel (first HUD button, labelled with the dot's name when there is one dot or `Dots` when several) with profile header (name, mode, daily brief time, rules), oldest-to-newest conversation with user/dot styling and question/error markers, reply box posting to `/api/dots/:id/messages` with a `thinking…` indicator until a newer outgoing reply arrives, and responsibilities split into **Needs you**, **In progress** (including the dot's own turn), and **Keeping an eye on** with Pause/Resume and Run now actions.

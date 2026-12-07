@@ -4,14 +4,15 @@ import { readFileSync } from 'node:fs';
 import {
   ACCESSORIES, BOARD_ASPECT, BOARD_TOP, ROOM_MIN_D, ROOM_MIN_W, ZONES_START_Z, appearanceOf, assignSeats, classifyRun,
   fitFontSize, fitPill, formatAgo, formatElapsed, frameBox, initialView, layoutLabels, layoutZones, nudgeClearOf, numberRuns,
-  planZones, presentChildren, roomSize, selectPeople, signalPriority, signalsOf, viewAvoid, viewInsets, wallLayout, zoneNameOf,
+  presentChildren, roomSize, selectPeople, signalPriority, signalsOf, viewAvoid, viewInsets, wallLayout,
   CEO_DESK_X, CEO_JACKETS, CEO_SLOT_Z, MAX_CEOS, SUITE_D, SUITE_W, ceoAgentSet, ceoLook, ceoPlacement,
   ceoHudLine, ceoLabelOf, directingText, selectCeos, wholeBox, windowZs,
   isTaskStale, projectNameOf, projectNamesOf,
-  MAX_DUTY_MARKERS, dutyLastRunSummary, dutyMessageMeta, dutyStatusOf, formatDutyNextCheck,
-  formatRelativeNext, isDutiesApiMissing, isDutyRunning, orderDutyMessages, selectSceneDuties, sortDuties,
-  dotHudLabel, dotMessageMeta, dotPulseState, groupDutiesByDot, isDotsApiMissing, isDotThinking,
-  isHomeDuty, splitDotResponsibilities,
+  MAX_REST_SLOTS, buildMemberState, conversationMessageMeta, describeRunWork, formatRelativeNext,
+  formatTaskCadence, formatTaskNextCheck, formatTeamMetric, groupRecurringTasksByTeam, isRecurringTask,
+  isTaskRunning, isTeamThinking, memberLastRun, memberLastRunSummary, memberRunsFor, orderMessages,
+  planTeamRooms, restSlotPlacement, sortRecurringTasks, splitTeamActivity, taskLastRunSummary, taskStatusOf,
+  teamHudLabel, teamMetricOf,
 } from '../web/logic.js';
 
 const NOW = Date.parse('2026-11-23T12:00:00.000Z');
@@ -45,14 +46,14 @@ test('numberRuns numbers the runs of a persona by order of start; a lone run has
     run(10, { started_at: iso(9 * MIN) }),
     run(20, { started_at: iso(4 * MIN) }),
     run(40, { name: 'qa', started_at: iso(2 * MIN) }),
-    run(50, { kind: 'routine', name: 'dev', started_at: iso(2 * MIN) }),
+    run(50, { kind: 'task', name: 'dev', started_at: iso(2 * MIN) }),
   ];
   const numbers = numberRuns(runs);
   assert.deepEqual(numbers.get(10), { n: 1, count: 3, label: 'dev #1' });
   assert.deepEqual(numbers.get(20), { n: 2, count: 3, label: 'dev #2' });
   assert.deepEqual(numbers.get(30), { n: 3, count: 3, label: 'dev #3' });
   assert.deepEqual(numbers.get(40), { n: 1, count: 1, label: 'qa' });
-  assert.deepEqual(numbers.get(50), { n: 1, count: 1, label: 'dev' }, 'a routine is another persona than an agent of the same name');
+  assert.deepEqual(numbers.get(50), { n: 1, count: 1, label: 'dev' }, 'a task run is numbered separately from an agent run of the same name');
 });
 
 test('numberRuns breaks ties in the start time by id', () => {
@@ -103,11 +104,17 @@ test('appearanceOf: same shirt, skin and hairstyle for a persona, different deta
   assert.deepEqual(appearanceOf(run(1), 1, 3), a);
 });
 
-test('appearanceOf: routines wear a vest over a plain shirt, agents do not', () => {
-  const routine = appearanceOf(run(1, { kind: 'routine', name: 'deps-audit' }), 1, 1);
-  assert.ok(routine.vest);
-  assert.equal(routine.shirt.s, 0);
-  assert.equal(appearanceOf(run(1), 1, 1).vest, null);
+test('appearanceOf: task runs wear a vest over a plain shirt, leads carry lead=true without a CEO jacket', () => {
+  const taskRun = appearanceOf(run(1, { kind: 'task', name: 'deps-audit' }), 1, 1);
+  assert.ok(taskRun.vest);
+  assert.equal(taskRun.shirt.s, 0);
+  assert.equal(taskRun.lead, false);
+  const agentLook = appearanceOf(run(1), 1, 1);
+  assert.equal(agentLook.vest, null);
+  assert.equal(agentLook.lead, false);
+  const leadLook = appearanceOf({ name: 'Ada', lead: true }, 1, 1);
+  assert.equal(leadLook.lead, true);
+  assert.equal(leadLook.jacket, undefined);
 });
 
 test('formatElapsed gives mm:ss and keeps counting minutes; bad values give --:--', () => {
@@ -466,61 +473,10 @@ test('nudgeClearOf lifts a bubble above an overlapping zone sign, drops below if
   assert.deepEqual(nudgeClearOf({ x: 10, y: 300, w: 120, h: 40 }, [], { maxX: 390, pad: 8 }), { x: 68, y: 300 });
 });
 
-test('initialView: the busy zones if somebody works, the whole room otherwise', () => {
+test('initialView: the busy rooms if somebody works, the whole office otherwise', () => {
   assert.equal(initialView(0), 'all');
   assert.equal(initialView(1), 'busy');
   assert.equal(initialView(5), 'busy');
-});
-
-test('zoneNameOf: the project of a routine, the repository of an agent, workspace when unknown', () => {
-  const projects = new Map([['audit', 'isquadapi']]);
-  assert.equal(zoneNameOf({ kind: 'routine', name: 'audit', repo: 'x' }, projects), 'isquadapi');
-  assert.equal(zoneNameOf({ kind: 'routine', name: 'gone', repo: 'foreman' }, projects), 'foreman');
-  assert.equal(zoneNameOf({ kind: 'agent', name: 'dev', repo: 'foreman' }, projects), 'foreman');
-  assert.equal(zoneNameOf({ kind: 'agent', name: 'dev', repo: null }), 'workspace');
-});
-
-test('zoneNameOf uses the project display name for routine and repository IDs', () => {
-  const projects = new Map([['project-id', 'Friendly project']]);
-  assert.equal(zoneNameOf({ kind: 'routine', name: 'audit', repo: 'x' }, new Map([['audit', 'project-id']]), projects), 'Friendly project');
-  assert.equal(zoneNameOf({ kind: 'agent', name: 'dev', repo: 'project-id' }, new Map(), projects), 'Friendly project');
-  assert.equal(zoneNameOf({ kind: 'agent', name: 'dev', repo: 'unknown-id' }, new Map(), projects), 'unknown-id');
-});
-
-test('planZones: one zone per repository in the history and per routine project, alphabetical, stable between polls', () => {
-  const routines = [{ name: 'audit', project: 'isquadapi' }, { name: 'deps', project: 'Foreman' }];
-  const busy = [
-    run('1', { repo: 'foreman' }),
-    run('2', { repo: 'bal_isquad', status: 'ok', ended_at: iso(MIN) }),
-    run('3', { repo: 'isquadapi', status: 'error', ended_at: iso(MIN) }),
-  ];
-  const names = (plan) => plan.zones.map((z) => z.name);
-  const first = planZones({ runs: busy, routines });
-  assert.deepEqual(names(first), ['bal_isquad', 'Foreman', 'isquadapi'], 'sorted by lowercase key; the first spelling seen is kept');
-  assert.deepEqual(first.zones.map((z) => z.key), ['bal_isquad', 'foreman', 'isquadapi']);
-  assert.equal(first.hidden, 0);
-
-  // The foreman agent finishes: the zone is still there, with the same neighbours in the same order.
-  const done = busy.map((r) => (r.id === '1' ? { ...r, status: 'ok', ended_at: iso(1) } : r));
-  assert.deepEqual(planZones({ runs: done, routines }), first);
-  // Same set in another order of runs: same result (nothing jumps between polls).
-  assert.deepEqual(planZones({ runs: [...busy].reverse(), routines }), first);
-  // Dry and skipped runs count as history too.
-  assert.deepEqual(names(planZones({ runs: [run('9', { repo: 'zeta', status: 'skipped', dry_run: 1 })] })), ['zeta']);
-  // A zone seen before stays even when its runs fall out of the loaded history.
-  assert.deepEqual(names(planZones({ runs: [], routines: [], sticky: ['foreman', 'isquadapi'] })), ['foreman', 'isquadapi']);
-  // Nothing at all: no zones, no crash.
-  assert.deepEqual(planZones({}), { zones: [], hidden: 0 });
-  assert.deepEqual(names(planZones({ runs: [run('4', { repo: null })] })), ['workspace']);
-});
-
-test('planZones: over the cap, zones with people win, the rest go alphabetically, and the result stays sorted', () => {
-  const runs = ['a', 'b', 'c', 'd', 'e'].map((repo, i) => run(String(i), { repo, status: 'ok', ended_at: iso(MIN) }));
-  runs.push(run('w', { repo: 'e' })); // e is busy
-  const plan = planZones({ runs, max: 3 });
-  assert.deepEqual(plan.zones.map((z) => z.key), ['a', 'b', 'e']);
-  assert.equal(plan.hidden, 2);
-  assert.deepEqual(planZones({ runs, max: 5 }).zones.map((z) => z.key), ['a', 'b', 'c', 'd', 'e']);
 });
 
 test('office.js loads as a module without a browser', async () => {
@@ -729,64 +685,106 @@ test('frameBox with partial-height left overlay keeps upper boxes clear while le
   }
 });
 
-// ---- Duties -------------------------------------------------------------------------------
+// ---- Unified Tasks (crewboss 0.4) ---------------------------------------------------------
 
-function duty(id, extra = {}) {
+function recurringTask(id, extra = {}) {
   return {
     id,
-    title: `Duty ${id}`,
+    title: `Task ${id}`,
     goal: `Goal for ${id}`,
     mode: 'read',
-    status: 'active',
+    status: 'open',
+    recurrence: 'adaptive',
+    schedule: null,
+    every_minutes: null,
     awaiting_reply: 0,
     next_check_at: new Date(NOW + 60 * MIN).toISOString(),
     last_run_at: null,
+    member_id: 'm1',
+    member_name: 'Ada',
+    team_id: 't1',
+    team_name: 'Platform',
+    source: 'store',
     created_at: iso(120 * MIN),
     updated_at: iso(30 * MIN),
     ...extra,
   };
 }
 
-test('dutyStatusOf maps active, waiting for reply, paused, done and unknown statuses', () => {
-  assert.deepEqual(dutyStatusOf(duty('a')), { key: 'active', label: 'Active', badge: 'active', waiting: false });
-  assert.deepEqual(dutyStatusOf(duty('w', { awaiting_reply: 1 })), {
+function teamObj(id, name, extra = {}) {
+  return {
+    id,
+    name,
+    goal: `Goal of ${name}`,
+    rules: '',
+    brief_at: '09:00',
+    paused_at: null,
+    lead: null,
+    members: [],
+    tasks: [],
+    watches: [],
+    proposals: [],
+    messages: [],
+    ...extra,
+  };
+}
+
+function memberObj(id, name, extra = {}) {
+  return {
+    id,
+    name,
+    team_id: 't1',
+    team_name: 'Platform',
+    role: 'dev',
+    lead: false,
+    size: 'medium',
+    mode: 'write',
+    paused_at: null,
+    last_run: null,
+    ...extra,
+  };
+}
+
+test('isRecurringTask and taskStatusOf map unified /api/tasks rows cleanly', () => {
+  assert.equal(isRecurringTask({ id: 'a', recurrence: null }), false);
+  assert.equal(isRecurringTask(recurringTask('a')), true);
+  assert.equal(isRecurringTask(recurringTask('a', { recurrence: 'schedule', schedule: 'daily' })), true);
+  assert.deepEqual(taskStatusOf(recurringTask('a')), { key: 'open', label: 'Active', badge: 'active', waiting: false });
+  assert.deepEqual(taskStatusOf(recurringTask('w', { awaiting_reply: 1 })), {
     key: 'waiting', label: 'Waiting for reply', badge: 'waiting', waiting: true,
   });
-  assert.deepEqual(dutyStatusOf(duty('w2', { awaiting_reply: true })), {
-    key: 'waiting', label: 'Waiting for reply', badge: 'waiting', waiting: true,
-  });
-  assert.deepEqual(dutyStatusOf(duty('p', { status: 'paused', awaiting_reply: 1 })), {
+  assert.deepEqual(taskStatusOf(recurringTask('p', { status: 'paused', awaiting_reply: 1 })), {
     key: 'paused', label: 'Paused', badge: 'paused', waiting: false,
   });
-  assert.deepEqual(dutyStatusOf(duty('d', { status: 'done', awaiting_reply: 1 })), {
+  assert.deepEqual(taskStatusOf(recurringTask('d', { status: 'done', awaiting_reply: 1 })), {
     key: 'done', label: 'Done', badge: 'done', waiting: false,
   });
-  assert.deepEqual(dutyStatusOf(duty('x', { status: 'custom' })), {
-    key: 'custom', label: 'custom', badge: 'skipped', waiting: false,
+  assert.deepEqual(taskStatusOf(recurringTask('r', { status: 'retired' })), {
+    key: 'retired', label: 'Retired', badge: 'skipped', waiting: false,
   });
-  assert.equal(dutyStatusOf(null).key, 'active');
+  assert.equal(taskStatusOf(null).key, 'open');
 });
 
-test('sortDuties puts waiting-for-reply first, then active by next check, then paused, then done', () => {
+test('sortRecurringTasks puts waiting-for-reply first, then active by next check, then paused, done and retired', () => {
   const list = [
-    duty('done1', { status: 'done', updated_at: iso(5 * MIN) }),
-    duty('act-later', { next_check_at: new Date(NOW + 180 * MIN).toISOString() }),
-    duty('paused1', { status: 'paused', updated_at: iso(10 * MIN) }),
-    duty('wait-new', { awaiting_reply: 1, next_check_at: null, updated_at: iso(2 * MIN) }),
-    duty('act-soon', { next_check_at: new Date(NOW + 15 * MIN).toISOString() }),
-    duty('wait-old', { awaiting_reply: 1, next_check_at: null, updated_at: iso(40 * MIN) }),
-    duty('paused2', { status: 'paused', updated_at: iso(1 * MIN) }),
+    recurringTask('ret1', { status: 'retired', updated_at: iso(2 * MIN) }),
+    recurringTask('done1', { status: 'done', updated_at: iso(5 * MIN) }),
+    recurringTask('act-later', { next_check_at: new Date(NOW + 180 * MIN).toISOString() }),
+    recurringTask('paused1', { status: 'paused', updated_at: iso(10 * MIN) }),
+    recurringTask('wait-new', { awaiting_reply: 1, next_check_at: null, updated_at: iso(2 * MIN) }),
+    recurringTask('act-soon', { next_check_at: new Date(NOW + 15 * MIN).toISOString() }),
+    recurringTask('wait-old', { awaiting_reply: 1, next_check_at: null, updated_at: iso(40 * MIN) }),
+    recurringTask('paused2', { status: 'paused', updated_at: iso(1 * MIN) }),
   ];
   const copy = list.slice();
-  const sorted = sortDuties(list);
+  const sorted = sortRecurringTasks(list);
   assert.deepEqual(list, copy, 'input array is not mutated');
-  assert.deepEqual(sorted.map((d) => d.id), [
-    'wait-old', 'wait-new', 'act-soon', 'act-later', 'paused2', 'paused1', 'done1',
+  assert.deepEqual(sorted.map((t) => t.id), [
+    'wait-old', 'wait-new', 'act-soon', 'act-later', 'paused2', 'paused1', 'done1', 'ret1',
   ]);
-  // Tie-break deterministically by id.
-  const tied = sortDuties([duty('b'), duty('a')]);
-  assert.deepEqual(tied.map((d) => d.id), ['a', 'b']);
-  assert.deepEqual(sortDuties(null), []);
+  const tied = sortRecurringTasks([recurringTask('b'), recurringTask('a')]);
+  assert.deepEqual(tied.map((t) => t.id), ['a', 'b']);
+  assert.deepEqual(sortRecurringTasks(null), []);
 });
 
 test('formatRelativeNext formats due now, minutes, hours, days and invalid dates', () => {
@@ -805,277 +803,313 @@ test('formatRelativeNext formats due now, minutes, hours, days and invalid dates
   assert.equal(formatRelativeNext('not-a-date', NOW), '—');
 });
 
-test('formatDutyNextCheck handles running, waiting, paused, done and scheduled active duties', () => {
+test('formatTaskNextCheck, formatTaskCadence, isTaskRunning and taskLastRunSummary handle unified tasks', () => {
   const future = (ms) => new Date(NOW + ms).toISOString();
-  assert.equal(formatDutyNextCheck(duty('a', { next_check_at: future(2 * 60 * MIN) }), NOW), 'in 2 h');
-  assert.equal(formatDutyNextCheck(duty('w', { awaiting_reply: 1, next_check_at: null }), NOW), 'waiting for reply');
-  assert.equal(formatDutyNextCheck(duty('p', { status: 'paused' }), NOW), 'paused');
-  assert.equal(formatDutyNextCheck(duty('d', { status: 'done' }), NOW), 'done');
-  assert.equal(formatDutyNextCheck(duty('r', { runs: [{ status: 'running' }] }), NOW), 'running now');
-  assert.equal(formatDutyNextCheck(null, NOW), '—');
+  assert.equal(formatTaskNextCheck(recurringTask('a', { next_check_at: future(2 * 60 * MIN) }), NOW), 'in 2 h');
+  assert.equal(formatTaskNextCheck(recurringTask('w', { awaiting_reply: 1, next_check_at: null }), NOW), 'waiting for reply');
+  assert.equal(formatTaskNextCheck(recurringTask('p', { status: 'paused' }), NOW), 'paused');
+  assert.equal(formatTaskNextCheck(recurringTask('d', { status: 'done' }), NOW), 'done');
+  assert.equal(formatTaskNextCheck(recurringTask('x', { status: 'retired' }), NOW), 'retired');
+  assert.equal(formatTaskNextCheck(recurringTask('r', { runs: [{ status: 'running' }] }), NOW), 'running now');
+  assert.equal(formatTaskNextCheck(recurringTask('r2'), NOW, [run(9, { kind: 'task', task_id: 'r2' })]), 'running now');
+  assert.equal(formatTaskNextCheck(null, NOW), '—');
+
+  assert.equal(formatTaskCadence(recurringTask('a', { schedule: 'Mon *-*-* 09:00:00' })), 'Mon *-*-* 09:00:00');
+  assert.equal(formatTaskCadence(recurringTask('a', { every_minutes: 30 })), 'every 30 min');
+  assert.equal(formatTaskCadence(recurringTask('a')), 'adaptive');
+
+  assert.equal(isTaskRunning(recurringTask('a')), false);
+  assert.equal(isTaskRunning(recurringTask('a', { running: true })), true);
+  assert.equal(isTaskRunning(recurringTask('a', { last_run: { status: 'running' } })), true);
+  assert.equal(isTaskRunning(recurringTask('a'), [run(7, { kind: 'task', task_id: 'a' })]), true);
+
+  assert.equal(taskLastRunSummary(recurringTask('a', { last_run_summary: ' Triaged 3 issues ' })), 'Triaged 3 issues');
+  assert.equal(taskLastRunSummary(recurringTask('a', { last_run: { summary: 'All clear' } })), 'All clear');
+  assert.equal(taskLastRunSummary(recurringTask('a', { runs: [{ status: 'running', summary: '' }, { status: 'ok', summary: 'Previous' }] })), 'Previous');
+  assert.equal(taskLastRunSummary(recurringTask('a')), '');
 });
 
-test('isDutyRunning and dutyLastRunSummary inspect inline fields and runs arrays', () => {
-  assert.equal(isDutyRunning(duty('a')), false);
-  assert.equal(isDutyRunning(duty('a', { running: true })), true);
-  assert.equal(isDutyRunning(duty('a', { last_run: { status: 'running' } })), true);
-  assert.equal(isDutyRunning(duty('a', { runs: [{ status: 'running', summary: '' }, { status: 'ok', summary: 'Checked' }] })), true);
-  assert.equal(dutyLastRunSummary(duty('a', { last_run_summary: ' Triaged 3 issues ' })), 'Triaged 3 issues');
-  assert.equal(dutyLastRunSummary(duty('a', { last_run: { summary: 'All clear' } })), 'All clear');
-  assert.equal(dutyLastRunSummary(duty('a', { runs: [{ status: 'running', summary: '' }, { status: 'ok', summary: 'Previous summary' }] })), 'Previous summary');
-  assert.equal(dutyLastRunSummary(duty('a')), '');
+test('groupRecurringTasksByTeam groups recurring tasks by team and puts unassigned under "No team"', () => {
+  const teams = [teamObj('t1', 'Platform'), teamObj('t2', 'Growth'), teamObj('t3', 'Empty')];
+  const list = [
+    recurringTask('u1', { team_id: null, team_name: null, next_check_at: new Date(NOW + 90 * MIN).toISOString() }),
+    recurringTask('p2', { team_id: 't1', next_check_at: new Date(NOW + 120 * MIN).toISOString() }),
+    recurringTask('p1', { team_id: 't1', awaiting_reply: 1, next_check_at: null }),
+    recurringTask('g1', { team_id: 't2' }),
+    recurringTask('orphan', { team_id: 't9', team_name: 'External' }),
+    recurringTask('u2', { team_id: null, team_name: null, awaiting_reply: 1, next_check_at: null }),
+  ];
+  const groups = groupRecurringTasksByTeam(list, teams);
+  assert.deepEqual(groups.map((g) => ({ teamId: g.teamId, name: g.name, ids: g.tasks.map((t) => t.id) })), [
+    { teamId: 't1', name: 'Platform', ids: ['p1', 'p2'] },
+    { teamId: 't2', name: 'Growth', ids: ['g1'] },
+    { teamId: 't9', name: 'External', ids: ['orphan'] },
+    { teamId: null, name: 'No team', ids: ['u2', 'u1'] },
+  ]);
 });
 
-test('orderDutyMessages sorts conversation oldest to newest with id tie-breaking', () => {
+// ---- Teams, metrics, members and rooms (crewboss 0.4) -------------------------------------
+
+test('teamMetricOf and formatTeamMetric extract metric watch latest vs previous and handle missing values', () => {
+  const teamWithWatch = teamObj('t1', 'Growth', {
+    watches: [
+      { id: 'w1', name: 'Health', metric: 0, last_output: 'ok', previous_output: 'ok' },
+      { id: 'w2', name: 'Signups', metric: 1, last_output: '42\n', previous_output: '38', status: 'active' },
+    ],
+  });
+  const metric = teamMetricOf(teamWithWatch);
+  assert.equal(metric.id, 'w2');
+  assert.equal(metric.name, 'Signups');
+  assert.equal(metric.latest, '42');
+  assert.equal(metric.previous, '38');
+  assert.equal(formatTeamMetric(metric), 'Signups: 42 (prev 38)');
+
+  assert.equal(formatTeamMetric(teamMetricOf(teamObj('t2', 'Ops', {
+    watches: [{ id: 'w3', name: 'Errors', metric: 1, last_output: '0', previous_output: null }],
+  }))), 'Errors: 0');
+  assert.equal(formatTeamMetric(teamMetricOf(teamObj('t3', 'Empty', {
+    watches: [{ id: 'w4', name: 'Latency', metric: 1, last_output: null, previous_output: null }],
+  }))), 'Latency: —');
+  assert.equal(teamMetricOf(teamObj('t4', 'NoMetric')), null);
+  assert.equal(formatTeamMetric(null), '');
+});
+
+test('teamHudLabel returns team name when there is one team and "Teams" when none or several', () => {
+  assert.equal(teamHudLabel([teamObj('t1', 'Platform')]), 'Platform');
+  assert.equal(teamHudLabel([teamObj('t1', '  Platform  ')]), 'Platform');
+  assert.equal(teamHudLabel([teamObj('t1', 'Platform'), teamObj('t2', 'Growth')]), 'Teams');
+  assert.equal(teamHudLabel([]), 'Teams');
+  assert.equal(teamHudLabel(null), 'Teams');
+  assert.equal(teamHudLabel([teamObj('t1', '   ')]), 'Teams');
+});
+
+test('memberRunsFor and buildMemberState map running task/member/team/agent runs by member_id to working vs resting', () => {
+  const ada = memberObj('m1', 'Ada', {
+    lead: true,
+    role: 'architect',
+    last_run: { id: 4, kind: 'team', status: 'ok', summary: 'Reviewed daily brief', ended_at: iso(15 * MIN) },
+  });
+  const bob = memberObj('m2', 'Bob', { role: 'engineer' });
+  const cara = memberObj('m3', 'Cara', { role: 'qa', paused_at: iso(60 * MIN) });
+  const dan = memberObj('m4', 'Dan', { role: 'ops' });
+
+  const runs = [
+    run(10, { kind: 'team', name: 'Platform', team_id: 't1', member_id: 'm1', started_at: iso(4 * MIN) }),
+    run(11, { kind: 'task', name: 'deps-audit', task_id: 'tk1', member_id: 'm2', started_at: iso(2 * MIN) }),
+    run(12, { kind: 'agent', name: 'Dan', member_id: 'm4', task: 'Fix CI', status: 'ok', ended_at: iso(5 * MIN), summary: 'Fixed CI' }),
+    run(13, { kind: 'member', name: 'Dan', member_id: 'm4', dry_run: 1, started_at: iso(1 * MIN) }),
+  ];
+  const recurring = [recurringTask('tk1', { title: 'Audit dependencies', member_id: 'm2' })];
+  const oneOff = [
+    { id: 'o1', title: 'Ship docs', status: 'open', member_id: 'm2', project: 'web' },
+    { id: 'o2', title: 'Old task', status: 'done', member_id: 'm4', project: 'web' },
+  ];
+  const signals = new Map([[11, { kind: 'question', message: 'Upgrade major?', id: 50 }]]);
+
+  assert.deepEqual(memberRunsFor('m1', runs).map((r) => r.id), [10]);
+  assert.deepEqual(memberRunsFor('m2', runs).map((r) => r.id), [11]);
+  assert.deepEqual(memberRunsFor('m4', runs), [], 'finished and dry runs do not make a member working');
+
+  const sAda = buildMemberState(ada, { runs, recurringTasks: recurring, oneOffTasks: oneOff, signals });
+  assert.equal(sAda.state, 'working');
+  assert.equal(sAda.lead, true);
+  assert.equal(sAda.role, 'architect');
+  assert.equal(sAda.currentWork, 'Team round');
+  assert.equal(sAda.lastRunSummary, 'Reviewed daily brief');
+
+  const sBob = buildMemberState(bob, { runs, recurringTasks: recurring, oneOffTasks: oneOff, signals });
+  assert.equal(sBob.state, 'working');
+  assert.equal(sBob.currentWork, 'Audit dependencies');
+  assert.equal(sBob.openTasksCount, 1);
+  assert.equal(sBob.signal?.kind, 'question');
+
+  const sCara = buildMemberState(cara, { runs, recurringTasks: recurring, oneOffTasks: oneOff });
+  assert.equal(sCara.state, 'resting');
+  assert.equal(sCara.paused, true);
+  assert.equal(sCara.idle, false, 'paused members are not reported as idle');
+
+  const sDan = buildMemberState(dan, { runs, recurringTasks: recurring, oneOffTasks: oneOff });
+  assert.equal(sDan.state, 'resting');
+  assert.equal(sDan.idle, true, 'active resting member with 0 open and 0 recurring tasks is idle');
+  assert.equal(sDan.lastRunSummary, 'Fixed CI');
+  assert.equal(memberLastRun(dan, runs)?.id, 12);
+  assert.equal(memberLastRunSummary(dan, runs), 'Fixed CI');
+
+  // Member run and agent run attributed to member_id also transition the member to working.
+  const sDanMemberShift = buildMemberState(dan, { runs: [run(14, { kind: 'member', name: 'Dan', member_id: 'm4' })] });
+  assert.equal(sDanMemberShift.state, 'working');
+  assert.equal(sDanMemberShift.currentWork, 'Member shift');
+  const sDanAgent = buildMemberState(dan, { runs: [run(15, { kind: 'agent', name: 'Dan', member_id: 'm4', task: 'Investigate leak' })] });
+  assert.equal(sDanAgent.state, 'working');
+  assert.equal(sDanAgent.currentWork, 'Investigate leak');
+  assert.equal(describeRunWork(run(15, { kind: 'agent', name: 'Dan', task: 'Investigate leak' })), 'Investigate leak');
+});
+
+test('planTeamRooms maps teams to rooms with goal, metric, paused flag, lead-first members, and Workspace only when needed', () => {
+  const lead = memberObj('m1', 'Zoe', { team_id: 't1', lead: true, role: 'lead' });
+  const dev = memberObj('m2', 'Alex', { team_id: 't1', lead: false, role: 'dev' });
+  const pausedMember = memberObj('m3', 'Sam', { team_id: 't2', lead: true, role: 'ops' });
+
+  const teams = [
+    teamObj('t2', 'Operations', {
+      goal: 'Keep uptime at 99.9%',
+      paused_at: iso(10 * MIN),
+      lead: pausedMember,
+      members: [pausedMember],
+    }),
+    teamObj('t1', 'Engineering', {
+      goal: 'Ship v0.4 cleanly',
+      lead,
+      members: [dev, lead],
+      watches: [{ id: 'w1', name: 'Open bugs', metric: 1, last_output: '3', previous_output: '7' }],
+      proposals: [{ id: 1, member_id: 'm2', status: 'pending', text: 'Update role' }],
+    }),
+  ];
+  const runs = [
+    run(20, { kind: 'member', name: 'Alex', member_id: 'm2' }),
+  ];
+  const oneOffTasks = [
+    { id: 'task1', title: 'Write tests', status: 'open', member_id: 'm2', project: 'core' },
+  ];
+
+  const { rooms, hidden } = planTeamRooms({ teams, runs, oneOffTasks });
+  assert.equal(hidden, 0);
+  assert.deepEqual(rooms.map((r) => r.name), ['Engineering', 'Operations'], 'sorted alphabetically; no Workspace room when no unassigned members or ad-hoc runs');
+
+  const eng = rooms[0];
+  assert.equal(eng.key, 'team:t1');
+  assert.equal(eng.goal, 'Ship v0.4 cleanly');
+  assert.equal(eng.paused, false);
+  assert.equal(eng.metricText, 'Open bugs: 3 (prev 7)');
+  assert.deepEqual(eng.members.map((m) => [m.name, m.lead, m.state]), [
+    ['Zoe', true, 'resting'],
+    ['Alex', false, 'working'],
+  ], 'lead is ordered first inside the room');
+  assert.equal(eng.workingCount, 1);
+  assert.equal(eng.openTasksCount, 1);
+  assert.equal(eng.pendingProposalsCount, 1);
+
+  const ops = rooms[1];
+  assert.equal(ops.paused, true);
+  assert.equal(ops.members[0].paused, true, 'team pause propagates to members');
+  assert.equal(ops.members[0].state, 'resting');
+
+  // Adding an ad-hoc run (no member_id) or unassigned member creates the Workspace room last.
+  const withAdHoc = planTeamRooms({
+    teams,
+    members: [memberObj('m9', 'Freelancer', { team_id: null, team_name: null })],
+    runs: [...runs, run(21, { kind: 'agent', name: 'reviewer', member_id: null, repo: 'api' })],
+  });
+  assert.deepEqual(withAdHoc.rooms.map((r) => r.name), ['Engineering', 'Operations', 'Workspace']);
+  const ws = withAdHoc.rooms[2];
+  assert.equal(ws.isTeam, false);
+  assert.equal(ws.members.length, 1);
+  assert.equal(ws.adHocPeople.length, 1);
+  assert.equal(ws.workingCount, 1);
+});
+
+test('planTeamRooms caps rooms keeping working rooms first, then active teams, then paused teams', () => {
+  const teams = [
+    teamObj('t1', 'Alpha', { paused_at: iso(MIN) }),
+    teamObj('t2', 'Beta'),
+    teamObj('t3', 'Gamma', { paused_at: iso(MIN) }),
+    teamObj('t4', 'Delta', { members: [memberObj('m4', 'Dev', { team_id: 't4' })] }),
+  ];
+  const runs = [run(1, { kind: 'member', name: 'Dev', member_id: 'm4' })];
+  const capped = planTeamRooms({ teams, runs, max: 2 });
+  assert.equal(capped.hidden, 2);
+  assert.deepEqual(capped.rooms.map((r) => r.name), ['Beta', 'Delta']);
+});
+
+test('restSlotPlacement provides distinct seated and standing rest-area positions and clamps indices', () => {
+  const slots = Array.from({ length: MAX_REST_SLOTS }, (_, i) => restSlotPlacement(i));
+  const coords = new Set(slots.map((s) => `${s.x},${s.z}`));
+  assert.equal(coords.size, MAX_REST_SLOTS, 'every rest slot has a distinct floor position');
+  assert.ok(slots.some((s) => s.pose === 'seated'));
+  assert.ok(slots.some((s) => s.pose === 'standing'));
+  assert.deepEqual(restSlotPlacement(-3), slots[0]);
+  assert.deepEqual(restSlotPlacement(99), slots[MAX_REST_SLOTS - 1]);
+});
+
+test('splitTeamActivity partitions needsYou, proposals, inProgress (all run kinds), keepingAnEye, inactive and idleMembers', () => {
+  const m1 = memberObj('m1', 'Ada', { lead: true });
+  const m2 = memberObj('m2', 'Bob');
+  const team = teamObj('t1', 'Platform', {
+    members: [m1, m2],
+    tasks: [
+      recurringTask('eye-late', { next_check_at: new Date(NOW + 180 * MIN).toISOString(), member_id: 'm1' }),
+      recurringTask('eye-soon', { next_check_at: new Date(NOW + 20 * MIN).toISOString(), member_id: 'm1' }),
+      recurringTask('run-task', { member_id: 'm1' }),
+      recurringTask('wait-1', { awaiting_reply: 1, next_check_at: null, member_id: 'm1' }),
+      recurringTask('paused-1', { status: 'paused', member_id: 'm1' }),
+      recurringTask('done-1', { status: 'done', member_id: 'm1' }),
+    ],
+    proposals: [
+      { id: 1, member_id: 'm2', status: 'pending', text: 'New instructions' },
+      { id: 2, member_id: 'm2', status: 'approved', text: 'Old' },
+    ],
+  });
+  const runs = [
+    run(100, { kind: 'team', name: 'Platform', team_id: 't1', member_id: 'm1', started_at: iso(5 * MIN) }),
+    run(101, { kind: 'task', name: 'run-task', task_id: 'run-task', member_id: 'm1', started_at: iso(2 * MIN) }),
+  ];
+  const split = splitTeamActivity(team, { runs, oneOffTasks: [] });
+  assert.deepEqual(split.keepingAnEye.map((t) => t.id), ['eye-soon', 'eye-late']);
+  assert.deepEqual(split.needsYou.map((t) => t.id), ['wait-1']);
+  assert.deepEqual(split.proposals.map((p) => p.id), [1]);
+  assert.deepEqual(split.inProgress.map((item) => item.id), [100, 101]);
+  assert.deepEqual(split.inactive.map((t) => t.id), ['paused-1', 'done-1']);
+  assert.deepEqual(split.idleMembers.map((m) => m.id), ['m2'], 'Bob has no running run, no open tasks and no recurring tasks');
+});
+
+test('orderMessages, conversationMessageMeta and isTeamThinking handle team/member/task conversations', () => {
   const msgs = [
     { id: 3, at: iso(1 * MIN), direction: 'in', kind: 'message', text: 'Yes' },
     { id: 1, at: iso(10 * MIN), direction: 'out', kind: 'message', text: 'Started' },
     { id: 5, at: iso(5 * MIN), direction: 'out', kind: 'question', text: 'Second at same time' },
     { id: 2, at: iso(5 * MIN), direction: 'out', kind: 'message', text: 'First at same time' },
   ];
-  const ordered = orderDutyMessages(msgs);
+  const ordered = orderMessages(msgs);
   assert.deepEqual(ordered.map((m) => m.id), [1, 2, 5, 3]);
   assert.equal(msgs[0].id, 3, 'does not mutate input');
-  assert.deepEqual(orderDutyMessages(null), []);
-});
+  assert.deepEqual(orderMessages(null), []);
 
-test('dutyMessageMeta maps user vs duty roles and question/error kind markers', () => {
-  assert.deepEqual(dutyMessageMeta({ direction: 'in', kind: 'message' }), {
-    role: 'user', senderLabel: 'You', kind: 'message', kindLabel: null, kindMarker: '', badgeClass: '', itemClass: 'duty-msg user',
+  assert.deepEqual(conversationMessageMeta({ direction: 'in', kind: 'message' }, 'Ada'), {
+    role: 'user', senderLabel: 'You', kind: 'message', kindLabel: null, kindMarker: '', badgeClass: '', itemClass: 'conv-msg user',
   });
-  assert.deepEqual(dutyMessageMeta({ direction: 'out', kind: 'message' }), {
-    role: 'duty', senderLabel: 'Duty', kind: 'message', kindLabel: null, kindMarker: '', badgeClass: '', itemClass: 'duty-msg duty',
+  assert.deepEqual(conversationMessageMeta({ direction: 'out', kind: 'message' }, 'Ada'), {
+    role: 'agent', senderLabel: 'Ada', kind: 'message', kindLabel: null, kindMarker: '', badgeClass: '', itemClass: 'conv-msg from-agent',
   });
-  assert.deepEqual(dutyMessageMeta({ direction: 'out', kind: 'question' }), {
-    role: 'duty', senderLabel: 'Duty', kind: 'question', kindLabel: 'Question', kindMarker: '?', badgeClass: 'badge question', itemClass: 'duty-msg duty kind-question',
+  assert.deepEqual(conversationMessageMeta({ direction: 'out', kind: 'question', author: 'Lead' }, 'Ada'), {
+    role: 'agent', senderLabel: 'Lead', kind: 'question', kindLabel: 'Question', kindMarker: '?', badgeClass: 'badge question', itemClass: 'conv-msg from-agent kind-question',
   });
-  assert.deepEqual(dutyMessageMeta({ direction: 'out', kind: 'error' }), {
-    role: 'duty', senderLabel: 'Duty', kind: 'error', kindLabel: 'Error', kindMarker: '!', badgeClass: 'badge error', itemClass: 'duty-msg duty kind-error',
+  assert.deepEqual(conversationMessageMeta({ direction: 'out', kind: 'error' }, ''), {
+    role: 'agent', senderLabel: 'Team', kind: 'error', kindLabel: 'Error', kindMarker: '!', badgeClass: 'badge error', itemClass: 'conv-msg from-agent kind-error',
   });
-});
 
-test('isDutiesApiMissing detects 404/501 from older crewboss and ignores other errors', () => {
-  assert.equal(isDutiesApiMissing({ status: 404, message: 'not found' }), true);
-  assert.equal(isDutiesApiMissing({ status: 501, message: 'not implemented' }), true);
-  assert.equal(isDutiesApiMissing(404), true);
-  assert.equal(isDutiesApiMissing(501), true);
-  assert.equal(isDutiesApiMissing(new Error('request failed (404)')), true);
-  assert.equal(isDutiesApiMissing(new Error('not found')), true);
-  assert.equal(isDutiesApiMissing({ status: 500, message: 'internal error' }), false);
-  assert.equal(isDutiesApiMissing({ status: 401, message: 'missing or invalid token' }), false);
-  assert.equal(isDutiesApiMissing({ status: 400, message: 'invalid duty status' }), false);
-  assert.equal(isDutiesApiMissing({ status: 403, message: 'not found' }), false);
-  assert.equal(isDutiesApiMissing(new Error('Failed to fetch')), false);
-  assert.equal(isDutiesApiMissing(null), false);
-});
-
-test('selectSceneDuties keeps active duties with waiting first, pulses waiting or running, and caps at MAX_DUTY_MARKERS', () => {
-  const duties = [
-    duty('p', { status: 'paused' }),
-    duty('d', { status: 'done' }),
-    duty('a1', { next_check_at: new Date(NOW + 30 * MIN).toISOString() }),
-    duty('r1', { next_check_at: new Date(NOW + 60 * MIN).toISOString(), runs: [{ status: 'running' }] }),
-    duty('w1', { awaiting_reply: 1, next_check_at: null }),
-  ];
-  const { items, hidden } = selectSceneDuties(duties);
-  assert.equal(hidden, 0);
-  assert.deepEqual(items.map((x) => [x.id, x.tone, x.pulsing]), [
-    ['w1', 'waiting', true],
-    ['a1', 'active', false],
-    ['r1', 'running', true],
-  ]);
-  const many = Array.from({ length: MAX_DUTY_MARKERS + 3 }, (_, i) => duty(`d${i}`));
-  const capped = selectSceneDuties(many);
-  assert.equal(capped.items.length, MAX_DUTY_MARKERS);
-  assert.equal(capped.hidden, 3);
-});
-
-// ---- Dots ---------------------------------------------------------------------------------
-
-function dotObj(id, name, extra = {}) {
-  return {
-    id,
-    name,
-    mode: 'write',
-    brief_at: '09:00',
-    rules: '',
-    home_duty_id: `home-${id}`,
-    ...extra,
-  };
-}
-
-test('isDotsApiMissing detects 404/501 from older crewboss and ignores other errors', () => {
-  assert.equal(isDotsApiMissing({ status: 404, message: 'not found' }), true);
-  assert.equal(isDotsApiMissing({ status: 501, message: 'not implemented' }), true);
-  assert.equal(isDotsApiMissing(404), true);
-  assert.equal(isDotsApiMissing(501), true);
-  assert.equal(isDotsApiMissing(new Error('request failed (404)')), true);
-  assert.equal(isDotsApiMissing(new Error('not implemented')), true);
-  assert.equal(isDotsApiMissing({ status: 500, message: 'internal error' }), false);
-  assert.equal(isDotsApiMissing({ status: 401, message: 'unauthorized' }), false);
-  assert.equal(isDotsApiMissing({ status: 409, message: 'dot already exists' }), false);
-  assert.equal(isDotsApiMissing(new Error('Failed to fetch')), false);
-  assert.equal(isDotsApiMissing(null), false);
-});
-
-test('dotHudLabel returns the dot name when there is one dot and "Dots" when none or several', () => {
-  assert.equal(dotHudLabel([dotObj('d1', 'Nova')]), 'Nova');
-  assert.equal(dotHudLabel([dotObj('d1', '  Nova  ')]), 'Nova');
-  assert.equal(dotHudLabel([dotObj('d1', 'Nova'), dotObj('d2', 'Atlas')]), 'Dots');
-  assert.equal(dotHudLabel([]), 'Dots');
-  assert.equal(dotHudLabel(null), 'Dots');
-  assert.equal(dotHudLabel([dotObj('d1', '   ')]), 'Dots');
-});
-
-test('groupDutiesByDot groups duties by owning dot, puts unowned under "No dot", and hides home duties', () => {
-  const dots = [dotObj('dot1', 'Nova'), dotObj('dot2', 'Atlas'), dotObj('dot3', 'Empty')];
-  const list = [
-    duty('u1', { dot_id: null, next_check_at: new Date(NOW + 90 * MIN).toISOString() }),
-    duty('home1', { dot_id: 'dot1', role: 'home' }),
-    duty('n2', { dot_id: 'dot1', next_check_at: new Date(NOW + 120 * MIN).toISOString() }),
-    duty('n1', { dot_id: 'dot1', awaiting_reply: 1, next_check_at: null }),
-    duty('a1', { dot_id: 'dot2', role: 'responsibility' }),
-    duty('orphan-dot', { dot_id: 'dot9' }),
-    duty('u2', { awaiting_reply: 1, next_check_at: null }),
-  ];
-  const copy = list.slice();
-  const groups = groupDutiesByDot(list, dots);
-  assert.deepEqual(list, copy, 'does not mutate input');
-  assert.deepEqual(groups.map((g) => ({ dotId: g.dotId, name: g.name, ids: g.duties.map((d) => d.id) })), [
-    { dotId: 'dot1', name: 'Nova', ids: ['n1', 'n2'] },
-    { dotId: 'dot2', name: 'Atlas', ids: ['a1'] },
-    { dotId: 'dot9', name: 'Dot dot9', ids: ['orphan-dot'] },
-    { dotId: null, name: 'No dot', ids: ['u2', 'u1'] },
-  ]);
-  assert.equal(isHomeDuty({ role: 'home' }), true);
-  assert.equal(isHomeDuty({ role: 'responsibility' }), false);
-  // selectSceneDuties also excludes home duties if ever returned.
-  const scene = selectSceneDuties([duty('home1', { role: 'home', awaiting_reply: 1 }), duty('r1')]);
-  assert.deepEqual(scene.items.map((x) => x.id), ['r1']);
-});
-
-test('splitDotResponsibilities partitions keeping-an-eye, in-progress (with dot own turn), needs-you and inactive', () => {
-  const resps = [
-    duty('eye-late', { next_check_at: new Date(NOW + 180 * MIN).toISOString() }),
-    duty('eye-soon', { next_check_at: new Date(NOW + 20 * MIN).toISOString() }),
-    duty('run-1', { last_run: { status: 'running', summary: '' } }),
-    duty('wait-1', { awaiting_reply: 1, next_check_at: null }),
-    duty('paused-1', { status: 'paused' }),
-    duty('done-1', { status: 'done' }),
-    duty('home-1', { role: 'home', running: true }),
-  ];
-  const plain = splitDotResponsibilities(resps, { dotName: 'Nova' });
-  assert.deepEqual(plain.keepingAnEye.map((d) => d.id), ['eye-soon', 'eye-late']);
-  assert.deepEqual(plain.inProgress.map((d) => d.id), ['run-1']);
-  assert.deepEqual(plain.needsYou.map((d) => d.id), ['wait-1']);
-  assert.deepEqual(plain.inactive.map((d) => d.id), ['paused-1', 'done-1']);
-
-  const withHomeTurn = splitDotResponsibilities(resps, {
-    dotName: 'Nova',
-    homeDuty: { id: 'home-d1', role: 'home', runs: [{ status: 'running' }] },
-  });
-  assert.equal(withHomeTurn.inProgress.length, 2);
-  assert.equal(withHomeTurn.inProgress[0].isDotTurn, true);
-  assert.equal(withHomeTurn.inProgress[0].title, 'Nova (answering)');
-  assert.equal(withHomeTurn.inProgress[1].id, 'run-1');
-
-  const withHomeFlag = splitDotResponsibilities([], { dotName: 'Nova', homeRunning: true });
-  assert.equal(withHomeFlag.inProgress.length, 1);
-  assert.equal(withHomeFlag.inProgress[0].isDotTurn, true);
-});
-
-test('dotPulseState pulses while answering or any responsibility is running or waiting, and stays calm otherwise', () => {
-  // No dots -> hidden, not pulsing.
-  const empty = dotPulseState([]);
-  assert.equal(empty.visible, false);
-  assert.equal(empty.pulsing, false);
-
-  // One calm dot with active responsibility -> visible, not pulsing, labelled with dot name.
-  const calm = dotPulseState([dotObj('d1', 'Nova', { responsibilities: [duty('r1')] })]);
-  assert.equal(calm.visible, true);
-  assert.equal(calm.pulsing, false);
-  assert.equal(calm.tone, 'active');
-  assert.equal(calm.label, 'Nova');
-  assert.equal(calm.targetDotId, 'd1');
-
-  // Dot answering its own turn -> pulses with running tone.
-  const answering = dotPulseState([dotObj('d1', 'Nova', { responsibilities: [] })], {
-    homeDuties: new Map([['d1', { id: 'home-d1', runs: [{ status: 'running' }] }]]),
-  });
-  assert.equal(answering.pulsing, true);
-  assert.equal(answering.answering, true);
-  assert.equal(answering.tone, 'running');
-
-  // Responsibility running -> pulses with running tone.
-  const runningResp = dotPulseState([dotObj('d1', 'Nova', {
-    responsibilities: [duty('r1', { last_run: { status: 'running' } })],
-  })]);
-  assert.equal(runningResp.pulsing, true);
-  assert.equal(runningResp.runningCount, 1);
-  assert.equal(runningResp.tone, 'running');
-
-  // Responsibility waiting for reply -> pulses with waiting tone (takes priority over running).
-  const waitingResp = dotPulseState([
-    dotObj('d1', 'Nova', { responsibilities: [duty('r1', { last_run: { status: 'running' } })] }),
-    dotObj('d2', 'Atlas', { responsibilities: [duty('r2', { awaiting_reply: 1 })] }),
-  ]);
-  assert.equal(waitingResp.pulsing, true);
-  assert.equal(waitingResp.waitingCount, 1);
-  assert.equal(waitingResp.runningCount, 1);
-  assert.equal(waitingResp.tone, 'waiting');
-  assert.equal(waitingResp.label, 'Dots');
-  assert.equal(waitingResp.targetDotId, null);
-
-  // Paused duty with awaiting_reply does not pulse.
-  const pausedWaiting = dotPulseState([dotObj('d1', 'Nova', {
-    responsibilities: [duty('r1', { status: 'paused', awaiting_reply: 1 })],
-  })]);
-  assert.equal(pausedWaiting.pulsing, false);
-  assert.equal(pausedWaiting.tone, 'idle');
-});
-
-test('isDotThinking stays pending until a newer outgoing message arrives', () => {
   const olderOut = { id: 9, at: iso(5 * MIN), direction: 'out', kind: 'message', text: 'Earlier reply' };
-  const userSent = { id: 10, at: iso(1 * MIN), direction: 'in', kind: 'message', text: 'Hello Nova' };
-  const newerIn = { id: 11, at: iso(30_000), direction: 'in', kind: 'message', text: 'Second question' };
-  const dotReply = { id: 12, at: iso(10_000), direction: 'out', kind: 'message', text: 'On it!' };
-  const dotError = { id: 13, at: iso(5_000), direction: 'out', kind: 'error', text: 'Failed' };
+  const userSent = { id: 10, at: iso(1 * MIN), direction: 'in', kind: 'message', text: 'Status?' };
+  const newerIn = { id: 11, at: iso(30_000), direction: 'in', kind: 'message', text: 'Follow-up' };
+  const reply = { id: 12, at: iso(10_000), direction: 'out', kind: 'message', text: 'All green' };
   const pending = { afterId: 10, sentAt: userSent.at };
 
-  assert.equal(isDotThinking([olderOut, userSent], null), false);
-  assert.equal(isDotThinking([olderOut, userSent], pending), true, 'older outgoing message does not resolve thinking');
-  assert.equal(isDotThinking([olderOut, userSent, newerIn], pending), true, 'another incoming message does not resolve thinking');
-  assert.equal(isDotThinking([olderOut, userSent, dotReply], pending), false, 'newer outgoing reply resolves thinking');
-  assert.equal(isDotThinking([olderOut, userSent, dotError], pending), false, 'newer outgoing error resolves thinking');
-  // Fallback to timestamp comparison when ids are absent.
-  assert.equal(isDotThinking([{ at: iso(2 * MIN), direction: 'out', text: 'old' }], { sentAt: iso(1 * MIN) }), true);
-  assert.equal(isDotThinking([{ at: iso(10_000), direction: 'out', text: 'new' }], { sentAt: iso(1 * MIN) }), false);
+  assert.equal(isTeamThinking([olderOut, userSent], null), false);
+  assert.equal(isTeamThinking([olderOut, userSent], pending), true);
+  assert.equal(isTeamThinking([olderOut, userSent, newerIn], pending), true);
+  assert.equal(isTeamThinking([olderOut, userSent, reply], pending), false);
+  assert.equal(isTeamThinking([{ at: iso(2 * MIN), direction: 'out', text: 'old' }], { sentAt: iso(1 * MIN) }), true);
+  assert.equal(isTeamThinking([{ at: iso(10_000), direction: 'out', text: 'new' }], { sentAt: iso(1 * MIN) }), false);
 });
 
-test('dotMessageMeta maps user vs dot roles with dot name and question/error markers', () => {
-  assert.deepEqual(dotMessageMeta({ direction: 'in', kind: 'message' }, 'Nova'), {
-    role: 'user', senderLabel: 'You', kind: 'message', kindLabel: null, kindMarker: '', badgeClass: '', itemClass: 'duty-msg user',
-  });
-  assert.deepEqual(dotMessageMeta({ direction: 'out', kind: 'message' }, 'Nova'), {
-    role: 'dot', senderLabel: 'Nova', kind: 'message', kindLabel: null, kindMarker: '', badgeClass: '', itemClass: 'duty-msg from-dot',
-  });
-  assert.deepEqual(dotMessageMeta({ direction: 'out', kind: 'question' }, 'Nova'), {
-    role: 'dot', senderLabel: 'Nova', kind: 'question', kindLabel: 'Question', kindMarker: '?', badgeClass: 'badge question', itemClass: 'duty-msg from-dot kind-question',
-  });
-  assert.deepEqual(dotMessageMeta({ direction: 'out', kind: 'error' }, ''), {
-    role: 'dot', senderLabel: 'Dot', kind: 'error', kindLabel: 'Error', kindMarker: '!', badgeClass: 'badge error', itemClass: 'duty-msg from-dot kind-error',
-  });
-});
-
-test('dot outgoing message class does not collide with the 8px office HUD status .dot rule', () => {
-  for (const kind of ['message', 'question', 'error']) {
-    const classes = dotMessageMeta({ direction: 'out', kind }, 'Nova').itemClass.split(/\s+/);
-    assert.ok(classes.includes('duty-msg'), `kind=${kind} keeps .duty-msg bubble base`);
-    assert.ok(classes.includes('from-dot'), `kind=${kind} uses dedicated .from-dot modifier`);
-    assert.ok(!classes.includes('dot'), `kind=${kind} must not use bare .dot class`);
+test('0.4 web assets have no legacy dot/duty/routine/finished_at endpoints or wording and keep clean CSS classes', () => {
+  const files = ['../web/logic.js', '../web/app.js', '../web/office.js', '../web/app.css'];
+  for (const rel of files) {
+    const src = readFileSync(new URL(rel, import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /\/api\/(dots|duties|routines)\b/, `${rel} must not call pre-0.4 endpoints`);
+    assert.doesNotMatch(src, /\bfinished_at\b/, `${rel} must use ended_at, not finished_at`);
+    assert.doesNotMatch(src, /\b(duty|duties|dotHud|dotPulse|dotMarker|dotObj|from-dot)\b/i, `${rel} must not retain dot/duty wording`);
   }
   const css = readFileSync(new URL('../web/app.css', import.meta.url), 'utf8');
-  assert.doesNotMatch(css, /\.office\s+\.dot\b/, 'HUD status dot rule must be scoped to .office .hud .dot');
-  assert.match(css, /\.office\s+\.hud\s+\.dot\s*\{/, 'HUD status dot rule stays active inside .office .hud');
-  assert.match(css, /\.duty-msg\.from-dot\b/, 'dot outgoing bubble style matches .duty-msg.from-dot');
+  assert.match(css, /\.office\s+\.hud\s+\.pip\s*\{/, 'HUD status indicator uses scoped .pip rule');
+  assert.match(css, /\.conv-msg\.from-agent\b/, 'conversation outgoing bubble style matches .conv-msg.from-agent');
 });

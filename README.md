@@ -1,26 +1,21 @@
 # crewboss-office-3d
 
-A standalone 3D office UI for the crewboss agent orchestrator. It shows running agents at desks, main sessions as CEOs, and dots, tasks, routines, duties, reports, runs, and memory around the office. The same panels remain available as a plain page when WebGL is unavailable. The UI is a static folder served by `crewboss serve`; it calls the engine's same-origin `/api/` endpoints.
+A standalone 3D office UI for **crewboss 0.4**. It shows each team as its own room with its goal and headline metric, each persistent member as a character inside their team's room (working at a desk when running or resting in the room's rest area otherwise), main sessions as CEOs in the executive office, and tasks, recurring schedules, reports, runs, and memory around the office. The same panels remain available as a plain page when WebGL is unavailable. The UI is a static folder served by `crewboss serve`; it calls the engine's same-origin `/api/` endpoints.
 
-![The crewboss office: agents at their desks by project, tasks on the whiteboard and the main session in the executive office](docs/office.png)
+![The crewboss office: team rooms, tasks on the whiteboard and main sessions in the executive office](docs/office.png)
 
-An agent that asks a question or is blocked raises a hand, with a floating marker and the message in its bubble, until somebody answers it.
+An agent or member that asks a question or is blocked raises a hand, with a floating marker and the message in its bubble, until somebody answers it.
 
-## Dots
+## Teams & Members (crewboss 0.4)
 
-Requires a version of `crewboss` with dots support (`/api/dots`). When connected to an older `crewboss` server that does not expose `/api/dots`, all dot UI (HUD button, grouped duty headers, and 3D marker) is hidden quietly.
+Requires `crewboss` 0.4 (`/api/teams`, `/api/members`, `/api/tasks`, `/api/runs`, `/api/watches`, `/api/proposals`).
 
-- **Dot panel:** reachable from the first HUD button (labelled with the dot's name when there is one dot, or `Dots` when several). Shows the dot's profile header (name, mode, daily brief time, and rules), its conversation ordered oldest to newest with distinct user vs. dot styling and question/error markers, and a reply box posting to `/api/dots/:id/messages` with a `thinking…` indicator until a newer outgoing message arrives on the next poll.
-- **Activity view:** splits the dot's responsibilities into **Needs you** (waiting for reply, linking to the duty detail), **In progress** (running responsibilities and the dot's own turn when running), **Keeping an eye on** (active responsibilities with next check and last run summary), and a secondary **Paused & done** list. Each responsibility reuses the Pause/Resume and Run now duty actions.
-- **3D office:** a single sculpted orb marker in the Direction area pulses while the dot is answering or any of its responsibilities is running or waiting for reply; clicking opens the dot panel.
-
-## Duties
-
-Requires a version of `crewboss` with duties support (`/api/duties`). When connected to an older `crewboss` server that does not expose `/api/duties`, the Duties panel and 3D console are hidden quietly.
-
-- **Duties panel:** lists ongoing duties grouped by owning dot (with unowned duties under `No dot`, and hidden home duties omitted), with their status badge (`active`, `waiting for reply`, `paused`, `done`), mode (`read`/`write`), relative next check time, and last run summary. Duties waiting for a reply are sorted first and highlighted. You can create a new duty (goal, optional title, mode, and optional dot) directly from the panel.
-- **Duty detail:** shows the goal, settings, recent runs (time, status, summary, and actions), and the conversation ordered oldest to newest with distinct user vs. duty styling and markers for questions and errors. You can reply in place, pause or resume, run now, or delete with in-page confirmation.
-- **3D office:** active duties appear as small markers on a side console along the left wall; markers pulse while a duty is waiting for a reply or has a run in progress, and clicking one opens its detail panel.
+- **Team rooms in 3D:** one room/area per team, labelled with the team name, goal, and headline metric (latest vs previous from the team's metric watch). Paused teams are dimmed visually and badged `PAUSED`. Clicking a room sign or floor opens the team's activity panel.
+- **Member characters:** every member appears as a character inside their team's room, with the team lead marked by a golden collar and floating emblem. When a member has a running run (`task`, `member`, `team`, or `agent` with its `member_id`), they sit at a desk and type; otherwise they rest in their room's rest area. Hovering a member shows their role, current work, and last run summary; clicking opens their member panel.
+- **Team activity view:** reachable from the first HUD button (labelled with the team's name when there is one team, or `Teams` when several). Shows the team's profile (status, lead, goal, metric latest vs previous with on-demand check, daily brief time, rules, pause/resume, and run round), its members, oldest-to-newest conversation posting to `/api/teams/:id/messages` with a `thinking…` indicator, pending role proposals with approve/reject actions, watches, and live activity split into **Needs you**, **In progress**, **Keeping an eye on**, and **Paused & done**.
+- **Members & Agents panel:** lists all members grouped by team with live working/resting/paused state and last run summary, lists configured personas (`/api/personas`), and includes a form to start ad-hoc agent runs (`POST /api/runs`). Clicking any member opens their detail view with role, current work, assigned tasks, mailbox conversation (`/api/members/:id/messages`), recent runs, pause/resume, and run shift.
+- **Unified Tasks & Recurring schedule:** one-off tasks appear as post-its on the whiteboard and in the Tasks panel (assigned to members); recurring tasks appear on the wall calendar under the clock and in the Recurring panel grouped by team, with status badges, next check times, conversation replies, wake, pause/resume, and run now.
+- **Presence & Runs:** live main sessions (`/api/presence`) appear as CEOs in the Direction glass office, highlighting the agents they direct on hover. The Runs panel covers all run kinds (`agent`, `task`, `team`, `member`) with live run events and replies.
 
 ## Install
 

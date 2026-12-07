@@ -1,32 +1,33 @@
 /**
  * crewboss web UI. The page is a 3D office (office.js); every feature lives in panels that this
- * file builds: tasks, routines, runs, reports and memory. The office shows them in a side panel
- * when you click its objects or the menu. Without WebGL (or if Three.js cannot load) the same
- * panels are shown as a plain page, so crewboss is never unusable.
+ * file builds: teams, members, tasks, recurring tasks, runs, reports, presence and memory. The
+ * office shows them in a side panel when you click its objects or the menu. Without WebGL (or if
+ * Three.js cannot load) the same panels are shown as a plain page, so crewboss is never unusable.
  */
 import {
-  dotHudLabel, dotMessageMeta, dutyLastRunSummary, dutyMessageMeta, dutyStatusOf, formatDutyNextCheck,
-  groupDutiesByDot, isDotsApiMissing, isDotThinking, isDutiesApiMissing, isDutyRunning, isHomeDuty,
-  orderDutyMessages, parseTime, presentChildren, projectNameOf, projectNamesOf, sortDuties,
-  splitDotResponsibilities,
+  buildMemberState, conversationMessageMeta, formatTaskCadence, formatTaskNextCheck, formatTeamMetric,
+  groupRecurringTasksByTeam, isRecurringTask, isTaskRunning, isTeamThinking, orderMessages, parseTime,
+  presentChildren, projectNameOf, projectNamesOf, sortRecurringTasks, splitTeamActivity, taskLastRunSummary,
+  taskStatusOf, teamHudLabel, teamMetricOf,
 } from './logic.js';
 
 const main = document.getElementById('main');
 const statusBox = document.getElementById('status');
 
-const STATUS_LABELS = { open: 'Open', in_progress: 'In progress', done: 'Done' };
+const STATUS_LABELS = { open: 'Open', in_progress: 'In progress', paused: 'Paused', done: 'Done' };
+const ONE_OFF_COLUMNS = ['open', 'in_progress', 'done'];
 const PRIORITIES = ['high', 'medium', 'low'];
+const RECURRING_STATUS_FILTER = { all: 'All', open: 'Active', paused: 'Paused', done: 'Done', retired: 'Retired' };
+const RUN_KINDS = ['', 'agent', 'task', 'team', 'member'];
+const RUN_KIND_LABELS = { '': 'All', agent: 'Agent', task: 'Recurring task', team: 'Team', member: 'Member' };
 /** The menu: panels reachable from the office HUD and the plain page. */
 const MENU = [
-  ['dots', 'Dots'], ['tasks', 'Tasks'], ['newTask', 'New task'], ['routines', 'Routines'], ['duties', 'Duties'],
-  ['runs', 'Runs'], ['reports', 'Reports'], ['memory', 'Memory'],
+  ['teams', 'Teams'], ['members', 'Members'], ['tasks', 'Tasks'], ['newTask', 'New task'],
+  ['recurring', 'Recurring'], ['runs', 'Runs'], ['reports', 'Reports'], ['memory', 'Memory'],
 ];
 let uid = 0;
-let dutiesSupported = true;
-let dotsSupported = true;
-let knownDots = [];
-const dutyMenuButtons = new Set();
-const dotMenuButtons = new Set();
+let knownTeams = [];
+const teamMenuButtons = new Set();
 
 class Unauthorized extends Error {}
 class ApiError extends Error {
@@ -64,8 +65,8 @@ function options(values, selected, labels = {}) {
   return values.map((v) => el('option', { value: v, selected: v === selected, text: labels[v] ?? v }));
 }
 
-function badge(value) {
-  return el('span', { class: `badge ${value}`, text: STATUS_LABELS[value] ?? value });
+function badge(value, textOverride = null) {
+  return el('span', { class: `badge ${value}`, text: textOverride ?? STATUS_LABELS[value] ?? value });
 }
 
 function toast(message, { error = false } = {}) {
@@ -92,6 +93,10 @@ async function projectsMap() {
   return projectNamesOf(await api('GET', '/projects'));
 }
 
+function localDateParam(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
 function formatTime(value) {
   if (!value) return '—';
   const date = new Date(value);
@@ -103,6 +108,14 @@ function formatDuration(ms) {
   if (ms < 1000) return `${ms} ms`;
   const seconds = Math.round(ms / 1000);
   return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
+}
+
+function runDurationText(run) {
+  if (Number.isFinite(run?.duration_ms)) return formatDuration(run.duration_ms);
+  const started = parseTime(run?.started_at);
+  const ended = parseTime(run?.ended_at);
+  if (Number.isFinite(started) && Number.isFinite(ended)) return formatDuration(ended - started);
+  return null;
 }
 
 let stopOffice = null;
@@ -143,11 +156,17 @@ function show(title, ...content) {
 }
 
 // Each panel has an address in the hash, so links and the Back button work:
-// #dots, #dot/ID, #tasks?project=P&status=S, #newTask?project=P, #task/ID, #routines, #duties?status=S, #duty/ID,
-// #runs?kind=K, #run/ID, #reports, #report/ID, #ceo/SESSION, #memory?q=Q&scope=S.
-// No hash: no panel (the plain page shows tasks).
-const QUERY_ARGS = { tasks: ['project', 'status'], newTask: ['project'], duties: ['status'], runs: ['kind'], memory: ['q', 'scope'] };
-const ID_PANELS = ['task', 'run', 'report', 'ceo', 'duty', 'dot'];
+// #teams, #team/ID, #members, #member/ID, #tasks?project=P&status=S, #newTask?project=P,
+// #recurring?status=S, #task/ID, #runs?kind=K, #run/ID, #reports, #report/ID, #ceo/SESSION,
+// #memory?q=Q&scope=S.
+const QUERY_ARGS = {
+  tasks: ['project', 'status'],
+  newTask: ['project'],
+  recurring: ['status'],
+  runs: ['kind'],
+  memory: ['q', 'scope'],
+};
+const ID_PANELS = ['team', 'member', 'task', 'run', 'report', 'ceo'];
 const ARG_DEFAULTS = { status: 'all' };
 
 function toHash(name, args) {
@@ -188,53 +207,21 @@ function closePanel() {
 
 let renderSeq = 0;
 
-/** Quietly hide or show the Duties entry when talking to an older crewboss without /api/duties. */
-function setDutiesSupported(available) {
-  dutiesSupported = Boolean(available);
-  for (const btn of [...dutyMenuButtons]) {
+/** Update the cached team list and the HUD/menu Teams button label. */
+function setTeamsState(teams) {
+  if (Array.isArray(teams)) knownTeams = teams;
+  const label = teamHudLabel(knownTeams);
+  for (const btn of [...teamMenuButtons]) {
     if (!btn.isConnected) {
-      dutyMenuButtons.delete(btn);
+      teamMenuButtons.delete(btn);
       continue;
     }
-    btn.hidden = !dutiesSupported;
-  }
-  if (!dutiesSupported && (current?.[0] === 'duties' || current?.[0] === 'duty')) {
-    if (host?.closable) closePanel();
-    else render('tasks');
-  }
-}
-
-/** Quietly hide or show the Dot entry and update its label (dot name when 1 dot, "Dots" when several). */
-function setDotsState(available, dots = null) {
-  dotsSupported = Boolean(available);
-  if (Array.isArray(dots)) knownDots = dots;
-  const label = dotHudLabel(knownDots);
-  for (const btn of [...dotMenuButtons]) {
-    if (!btn.isConnected) {
-      dotMenuButtons.delete(btn);
-      continue;
-    }
-    btn.hidden = !dotsSupported;
     btn.textContent = label;
-  }
-  if (!dotsSupported && (current?.[0] === 'dots' || current?.[0] === 'dot')) {
-    if (host?.closable) closePanel();
-    else render('tasks');
   }
 }
 
 /** Draw a panel; a response that arrives after a newer panel was asked for is dropped. */
 async function render(name, ...args) {
-  if ((name === 'duties' || name === 'duty') && !dutiesSupported) {
-    if (host?.closable) closePanel();
-    else if (host) render('tasks');
-    return;
-  }
-  if ((name === 'dots' || name === 'dot') && !dotsSupported) {
-    if (host?.closable) closePanel();
-    else if (host) render('tasks');
-    return;
-  }
   const panel = PANELS[name];
   if (!panel || !host) return;
   current = [name, ...args];
@@ -245,22 +232,12 @@ async function render(name, ...args) {
     if (seq === renderSeq) show(title, ...content);
   } catch (err) {
     if (seq !== renderSeq) return;
-    if (name === 'duties' && isDutiesApiMissing(err)) {
-      setDutiesSupported(false);
-      return;
-    }
-    if ((name === 'dots' || name === 'dot') && isDotsApiMissing(err)) {
-      setDotsState(false, []);
-      return;
-    }
     showError(err);
   }
 }
 
-/** Open a panel by name (dots, dot, tasks, newTask, task, routines, duties, duty, runs, run, reports, report, memory) and put it in the hash. */
+/** Open a panel by name and put it in the hash. */
 async function open(name, ...args) {
-  if ((name === 'duties' || name === 'duty') && !dutiesSupported) return;
-  if ((name === 'dots' || name === 'dot') && !dotsSupported) return;
   if (!PANELS[name]) return;
   const hash = toHash(name, args);
   if (location.hash !== hash) history.pushState(null, '', hash);
@@ -277,11 +254,1069 @@ function route() {
     renderSeq += 1;
     document.title = 'crewboss';
     host.close();
-  } else render('tasks');
+  } else render('teams');
 }
 window.addEventListener('popstate', route);
 
-// ---- Tasks --------------------------------------------------------------------------------
+// ---- Shared conversation, proposal & recurring-task UI helpers ----------------------------
+
+const POLL_MS = 5000;
+const FAST_POLL_MS = 2500;
+
+function messageItem(msg, fallbackSender) {
+  const meta = conversationMessageMeta(msg, fallbackSender);
+  return el('li', { class: meta.itemClass },
+    el('div', { class: 'meta' },
+      el('strong', { text: meta.senderLabel }),
+      meta.kindLabel ? el('span', { class: meta.badgeClass, text: `${meta.kindMarker} ${meta.kindLabel}` }) : null,
+      el('span', { text: formatTime(msg.at) }),
+      meta.role === 'user' ? el('span', { class: 'muted', text: msg.read_at ? 'read' : 'unread' }) : null),
+    el('p', { class: 'conv-msg-text', text: msg.text }));
+}
+
+function runSummaryItem(run) {
+  const duration = runDurationText(run);
+  const actions = Array.isArray(run.actions) ? run.actions.filter(Boolean) : [];
+  return el('li', { class: 'item' },
+    el('div', { class: 'head' },
+      el('div', { class: 'meta' },
+        badge(run.status),
+        run.kind ? el('span', { text: run.kind }) : null,
+        el('span', { text: formatTime(run.started_at) }),
+        duration ? el('span', { text: duration }) : null),
+      run.id ? el('button', { type: 'button', onclick: () => open('run', run.id), text: 'Details' }) : null),
+    el('p', {
+      class: run.summary ? '' : 'muted',
+      text: run.summary || (run.status === 'running' ? 'Run in progress…' : 'No summary.'),
+    }),
+    actions.length
+      ? el('ul', { class: 'task-actions-list' }, actions.map((action) => el('li', { text: action })))
+      : null);
+}
+
+function proposalItem(proposal, { onDecided, setError }) {
+  const approveBtn = el('button', { type: 'button', class: 'primary', text: 'Approve' });
+  const rejectBtn = el('button', { type: 'button', class: 'danger', text: 'Reject' });
+  const decide = async (action) => {
+    setError?.('');
+    approveBtn.disabled = true;
+    rejectBtn.disabled = true;
+    try {
+      await api('POST', `/proposals/${encodeURIComponent(proposal.id)}/${action}`, {});
+      toast(action === 'approve' ? 'Role proposal approved' : 'Role proposal rejected');
+      changed();
+      await onDecided?.();
+    } catch (err) {
+      setError?.(err.message);
+      showError(err);
+      approveBtn.disabled = false;
+      rejectBtn.disabled = false;
+    }
+  };
+  approveBtn.addEventListener('click', () => decide('approve'));
+  rejectBtn.addEventListener('click', () => decide('reject'));
+  return el('li', { class: 'item task-waiting' },
+    el('div', { class: 'head' },
+      el('button', {
+        type: 'button',
+        class: 'link-title',
+        onclick: () => open('member', proposal.member_id),
+        text: `${proposal.member_name || proposal.member_id} · role proposal #${proposal.id}`,
+      }),
+      badge('waiting', 'Pending')),
+    el('pre', { class: 'body', text: proposal.text }),
+    el('div', { class: 'inline-actions' }, approveBtn, rejectBtn));
+}
+
+function recurringStatusBadge(task) {
+  const info = taskStatusOf(task);
+  return el('span', { class: `badge ${info.badge}`, text: info.label });
+}
+
+async function toggleTaskPause(task) {
+  const action = task.status === 'paused' ? 'resume' : 'pause';
+  const updated = await api('POST', `/tasks/${encodeURIComponent(task.id)}/${action}`, {});
+  return { action, updated };
+}
+
+async function triggerTaskRun(task) {
+  return api('POST', `/tasks/${encodeURIComponent(task.id)}/run`, {});
+}
+
+function recurringTaskRow(task, { projectNames, runs = [], now, onUpdated, setError, showWaitingQuestion = false }) {
+  const info = taskStatusOf(task);
+  const running = isTaskRunning(task, runs);
+  const summary = taskLastRunSummary(task);
+  const nextText = formatTaskNextCheck(task, now, runs);
+  const cadence = formatTaskCadence(task);
+  const canToggle = task.status !== 'done' && task.status !== 'retired';
+
+  const toggleBtn = canToggle
+    ? el('button', { type: 'button', text: task.status === 'paused' ? 'Resume' : 'Pause' })
+    : null;
+  const runBtn = task.status !== 'retired'
+    ? el('button', { type: 'button', class: 'primary', disabled: running, text: running ? 'Running…' : 'Run now' })
+    : null;
+
+  if (toggleBtn) {
+    toggleBtn.addEventListener('click', async () => {
+      const action = task.status === 'paused' ? 'resume' : 'pause';
+      setError?.('');
+      toggleBtn.disabled = true;
+      toggleBtn.textContent = action === 'pause' ? 'Pausing…' : 'Resuming…';
+      try {
+        await toggleTaskPause(task);
+        toast(action === 'pause' ? 'Task paused' : 'Task resumed');
+        changed();
+        await onUpdated?.();
+      } catch (err) {
+        setError?.(err.message);
+        showError(err);
+        toggleBtn.disabled = false;
+        toggleBtn.textContent = task.status === 'paused' ? 'Resume' : 'Pause';
+      }
+    });
+  }
+
+  if (runBtn) {
+    runBtn.addEventListener('click', async () => {
+      setError?.('');
+      runBtn.disabled = true;
+      runBtn.textContent = 'Starting…';
+      try {
+        await triggerTaskRun(task);
+        toast(`Task "${task.title || task.name}" started`);
+        changed();
+        setTimeout(() => { onUpdated?.(); }, 1000);
+      } catch (err) {
+        setError?.(err.message);
+        showError(err);
+        runBtn.disabled = false;
+        runBtn.textContent = 'Run now';
+      }
+    });
+  }
+
+  const questionText = showWaitingQuestion && task.waiting_question?.text ? String(task.waiting_question.text).trim() : '';
+
+  return el('li', { class: `item team-item${info.waiting ? ' task-waiting' : ''}` },
+    el('div', { class: 'head' },
+      el('button', {
+        type: 'button',
+        class: 'link-title',
+        onclick: () => open('task', task.id),
+        text: task.title || task.name || task.id,
+      }),
+      el('span', { class: 'badge-group' },
+        recurringStatusBadge(task),
+        running ? el('span', { class: 'badge running', text: 'Running' }) : null)),
+    el('div', { class: 'meta' },
+      task.member_name ? el('span', { text: task.member_name }) : null,
+      cadence ? el('span', { text: cadence }) : null,
+      el('span', { text: `Next: ${nextText}` }),
+      task.mode ? el('span', { text: `${task.mode} mode` }) : null,
+      task.project ? el('span', { text: `Project ${projectNameOf(task.project, projectNames, task.project_name)}` }) : null),
+    questionText ? el('p', { class: 'question-quote', text: `? ${questionText}` }) : null,
+    running
+      ? el('p', { class: 'item-summary', text: summary ? `Run in progress… Last: ${summary}` : 'Run in progress…' })
+      : summary
+        ? el('p', { class: 'item-summary muted', text: summary })
+        : el('p', { class: 'item-summary muted', text: task.last_run_at ? `Last run ${formatTime(task.last_run_at)}` : 'Never run.' }),
+    el('div', { class: 'inline-actions' },
+      info.waiting ? el('button', { type: 'button', onclick: () => open('task', task.id), text: 'Open & reply' }) : null,
+      toggleBtn,
+      runBtn));
+}
+
+function memberCard(m) {
+  const statusBadge = m.state === 'working'
+    ? el('span', { class: 'badge running', text: 'Working' })
+    : m.paused
+      ? el('span', { class: 'badge paused', text: 'Paused' })
+      : m.idle
+        ? el('span', { class: 'badge skipped', text: 'Idle · resting' })
+        : el('span', { class: 'badge ok', text: 'Resting' });
+  const detailLine = m.state === 'working'
+    ? `Working on: ${m.currentWork || m.activeRun?.name || 'run in progress'}`
+    : m.lastRunSummary
+      ? `Last run: ${m.lastRunSummary}`
+      : 'No runs yet.';
+  return el('button', {
+    type: 'button',
+    class: `card team-card${m.waitingCount ? ' task-waiting' : ''}`,
+    onclick: () => open('member', m.id),
+  },
+  el('span', { class: 'head-line' },
+    el('span', { class: 'title', text: `${m.lead ? '★ ' : ''}${m.name}` }),
+    el('span', { class: 'badge-group' },
+      m.lead ? el('span', { class: 'badge lead', text: 'Lead' }) : null,
+      statusBadge)),
+  el('span', { class: 'meta' },
+    el('span', { text: `Role: ${m.role || 'none'}` }),
+    m.openTasksCount ? el('span', { text: `${m.openTasksCount} open task${m.openTasksCount === 1 ? '' : 's'}` }) : null,
+    m.recurringTasksCount ? el('span', { text: `${m.recurringTasksCount} recurring` }) : null),
+  el('span', { class: 'item-summary muted', text: detailLine }));
+}
+
+// ---- Teams (Activity View) ----------------------------------------------------------------
+
+async function showTeams() {
+  const [teams, runs, oneOffTasks] = await Promise.all([
+    api('GET', '/teams'),
+    api('GET', '/runs?limit=100').catch(() => []),
+    api('GET', `/tasks?done_since=${localDateParam()}`).catch(() => []),
+  ]);
+  const list = Array.isArray(teams) ? teams : [];
+  setTeamsState(list);
+  if (list.length === 1) return showTeam(list[0].id);
+
+  const formError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
+  const nameInput = el('input', { required: true, autocomplete: 'off', placeholder: 'e.g. Platform' });
+  const goalInput = el('textarea', { rows: 2, placeholder: 'Optional team goal…' });
+  const leadInput = el('input', { autocomplete: 'off', placeholder: 'Lead name (defaults to team name)' });
+  const briefInput = el('input', { autocomplete: 'off', placeholder: 'HH:MM (e.g. 09:00)' });
+  const createForm = el('form', {
+    class: 'form',
+    onsubmit: async (e) => {
+      e.preventDefault();
+      formError.hidden = true;
+      const body = { name: nameInput.value.trim() };
+      if (!body.name) return;
+      if (goalInput.value.trim()) body.goal = goalInput.value.trim();
+      if (leadInput.value.trim()) body.lead = leadInput.value.trim();
+      if (briefInput.value.trim()) body.brief_at = briefInput.value.trim();
+      try {
+        const created = await api('POST', '/teams', body);
+        toast(`Team "${created.name}" created`);
+        changed();
+        await open('team', created.id);
+      } catch (err) {
+        formError.textContent = err.message;
+        formError.hidden = false;
+        showError(err);
+      }
+    },
+  },
+  formError,
+  el('div', { class: 'row' }, field('Team name', nameInput), field('Lead name (optional)', leadInput)),
+  field('Goal (optional)', goalInput),
+  field('Daily brief (optional)', briefInput),
+  el('div', { class: 'actions' }, el('button', { type: 'submit', class: 'primary', text: 'Create team' })));
+
+  if (!list.length) {
+    return ['Teams',
+      el('p', { class: 'muted', text: 'No teams yet. Create one below or run "crewboss team add <name>".' }),
+      el('details', { class: 'panel', open: true }, el('summary', { text: 'New team' }), createForm)];
+  }
+
+  const views = await Promise.all(list.map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
+  return ['Teams',
+    el('details', { class: 'panel' }, el('summary', { text: 'New team' }), createForm),
+    el('ul', { class: 'list' }, views.map((team) => {
+      const split = splitTeamActivity(team, { runs, oneOffTasks });
+      const metric = teamMetricOf(team);
+      const metricText = formatTeamMetric(metric);
+      const needs = split.needsYou.length + split.proposals.length;
+      const inProg = split.inProgress.length;
+      const membersCount = (team.members ?? []).length;
+      return el('li', {},
+        el('button', {
+          type: 'button',
+          class: `card team-card${needs ? ' task-waiting' : ''}${team.paused_at ? ' team-paused' : ''}`,
+          onclick: () => open('team', team.id),
+        },
+        el('span', { class: 'head-line' },
+          el('span', { class: 'title', text: team.name }),
+          el('span', { class: 'badge-group' },
+            team.paused_at ? el('span', { class: 'badge paused', text: 'Paused' }) : null,
+            needs ? el('span', { class: 'badge waiting', text: `${needs} needs you` }) : null,
+            inProg ? el('span', { class: 'badge running', text: `${inProg} in progress` }) : null,
+            !team.paused_at && !needs && !inProg ? el('span', { class: 'badge active', text: `${membersCount} member${membersCount === 1 ? '' : 's'}` }) : null)),
+        team.goal ? el('span', { class: 'item-summary', text: team.goal }) : null,
+        metricText ? el('span', { class: 'metric-chip', text: metricText }) : null,
+        el('span', { class: 'meta' },
+          team.lead ? el('span', { text: `Lead: ${team.lead.name}` }) : null,
+          el('span', { text: team.brief_at ? `Daily brief ${team.brief_at}` : 'No daily brief' }),
+          split.idleMembers.length ? el('span', { text: `${split.idleMembers.length} idle` }) : null)));
+    }))];
+}
+
+async function showTeam(id) {
+  const encoded = encodeURIComponent(id);
+  const [initialTeam, initialMessages, initialRuns, initialOneOff, projectNames] = await Promise.all([
+    api('GET', `/teams/${encoded}`),
+    api('GET', `/teams/${encoded}/messages?limit=200`).catch(() => null),
+    api('GET', '/runs?limit=100').catch(() => []),
+    api('GET', `/tasks?done_since=${localDateParam()}`).catch(() => []),
+    projectsMap().catch(() => new Map()),
+  ]);
+
+  let team = initialTeam;
+  let messages = Array.isArray(initialMessages) ? initialMessages : (initialTeam.messages ?? []);
+  let runs = Array.isArray(initialRuns) ? initialRuns : [];
+  let oneOffTasks = Array.isArray(initialOneOff) ? initialOneOff : [];
+  let pendingReply = null;
+  let pollTimer = null;
+
+  const rootWrap = el('div', { class: 'stack' });
+  const errorBanner = el('div', { class: 'inline-error', role: 'alert', hidden: true });
+  const setError = (msg) => {
+    errorBanner.textContent = msg || '';
+    errorBanner.hidden = !msg;
+  };
+
+  const profileWrap = el('div');
+  const membersWrap = el('div');
+  const proposalsWrap = el('div');
+  const needsYouWrap = el('div');
+  const inProgressWrap = el('div');
+  const keepingAnEyeWrap = el('div');
+  const watchesWrap = el('div');
+  const inactiveWrap = el('div');
+  const messagesWrap = el('div');
+
+  const togglePauseBtn = el('button', { type: 'button' });
+  const runTeamBtn = el('button', { type: 'button', class: 'primary', text: 'Run team round' });
+
+  const syncView = () => {
+    const now = Date.now();
+    const teamRunning = runs.some((r) => !r.dry_run && r.status === 'running' && r.kind === 'team' && String(r.team_id) === String(team.id));
+    const thinking = isTeamThinking(messages, pendingReply);
+    if (!thinking && pendingReply) pendingReply = null;
+    const showThinking = thinking || teamRunning;
+    const paused = Boolean(team.paused_at);
+
+    togglePauseBtn.textContent = paused ? 'Resume team' : 'Pause team';
+    togglePauseBtn.disabled = false;
+    runTeamBtn.disabled = teamRunning;
+    runTeamBtn.textContent = teamRunning ? 'Running…' : 'Run team round';
+
+    const metric = teamMetricOf(team);
+    const rulesText = typeof team.rules === 'string' ? team.rules.trim() : '';
+
+    profileWrap.replaceChildren(el('div', { class: `team-profile${paused ? ' team-paused' : ''}` },
+      el('div', { class: 'meta' },
+        paused ? el('span', { class: 'badge paused', text: 'Paused' }) : el('span', { class: 'badge active', text: 'Active' }),
+        showThinking ? el('span', { class: 'badge running', text: 'Answering' }) : null,
+        team.lead
+          ? el('button', {
+            type: 'button',
+            class: 'link-title',
+            onclick: () => open('member', team.lead.id),
+            text: `Lead: ${team.lead.name}${team.lead.role ? ` (${team.lead.role})` : ''}`,
+          })
+          : el('span', { text: 'No lead' }),
+        el('span', { text: team.brief_at ? `Daily brief: ${team.brief_at}` : 'Daily brief: off' })),
+      el('div', { class: 'stack-tight' },
+        el('span', { class: 'muted', text: 'Goal' }),
+        el('p', { class: 'info-box', text: team.goal?.trim() || 'No goal configured.' })),
+      metric
+        ? el('div', { class: 'metric-box' },
+          el('div', { class: 'head' },
+            el('strong', { text: `Metric · ${metric.name}` }),
+            metric.id
+              ? el('button', {
+                type: 'button',
+                text: 'Check now',
+                onclick: async () => {
+                  try {
+                    await api('POST', `/watches/${encodeURIComponent(metric.id)}/run`, {});
+                    toast(`Watch "${metric.name}" checked`);
+                    changed();
+                    await refreshTeam({ silent: true });
+                  } catch (err) { showError(err); }
+                },
+              })
+              : null),
+          el('div', { class: 'metric-values' },
+            el('span', {}, el('span', { class: 'muted', text: 'Latest: ' }), el('strong', { text: metric.latest || '—' })),
+            el('span', {}, el('span', { class: 'muted', text: 'Previous: ' }), el('strong', { text: metric.previous || '—' }))),
+          metric.lastError ? el('div', { class: 'inline-error', text: `Error: ${metric.lastError}` }) : null)
+        : null,
+      rulesText
+        ? el('div', { class: 'stack-tight' },
+          el('span', { class: 'muted', text: 'Rules' }),
+          el('p', { class: 'team-rules', text: rulesText }))
+        : null));
+
+    const memberStates = (team.members ?? [])
+      .map((m) => buildMemberState(m, { runs, recurringTasks: team.tasks ?? [], oneOffTasks, teamPaused: paused }))
+      .sort((a, b) => (b.lead - a.lead) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    const workingCount = memberStates.filter((m) => m.state === 'working').length;
+    const idleCount = memberStates.filter((m) => m.idle).length;
+
+    membersWrap.replaceChildren(
+      el('div', { class: 'section-head' },
+        el('h3', { text: 'Members' }),
+        el('span', { class: 'muted', text: `${workingCount} working · ${memberStates.length - workingCount} resting${idleCount ? ` (${idleCount} idle)` : ''}` })),
+      memberStates.length
+        ? el('ul', { class: 'list' }, memberStates.map((m) => el('li', {}, memberCard(m))))
+        : el('p', { class: 'muted', text: 'No members in this team.' }));
+
+    const ordered = orderMessages(messages);
+    const senderFallback = team.lead?.name || team.name;
+    messagesWrap.replaceChildren(...presentChildren([
+      ordered.length
+        ? el('ul', { class: 'list conv-messages' }, ordered.map((m) => messageItem(m, senderFallback)))
+        : el('p', { class: 'muted', text: 'No messages yet. Talk to the team lead below.' }),
+      showThinking
+        ? el('div', { class: 'thinking-indicator', role: 'status', 'aria-live': 'polite' },
+          el('span', { class: 'thinking-pulse', 'aria-hidden': 'true' }),
+          el('span', { text: `${senderFallback} is thinking…` }))
+        : null,
+    ]));
+
+    const split = splitTeamActivity(team, { runs, oneOffTasks });
+    const itemOpts = { projectNames, runs, now, onUpdated: () => refreshTeam({ silent: true }), setError };
+
+    proposalsWrap.replaceChildren(...presentChildren([
+      split.proposals.length
+        ? el('section', {},
+          el('div', { class: 'section-head' },
+            el('h3', { text: 'Pending role proposals' }),
+            el('span', { class: 'muted', text: String(split.proposals.length) })),
+          el('ul', { class: 'list' }, split.proposals.map((p) => proposalItem(p, { onDecided: () => refreshTeam({ silent: true }), setError }))))
+        : null,
+    ]));
+
+    needsYouWrap.replaceChildren(
+      el('div', { class: 'section-head' },
+        el('h3', { text: 'Needs you' }),
+        el('span', { class: 'muted', text: String(split.needsYou.length) })),
+      split.needsYou.length
+        ? el('ul', { class: 'list' }, split.needsYou.map((t) => recurringTaskRow(t, { ...itemOpts, showWaitingQuestion: true })))
+        : el('p', { class: 'muted', text: 'Nothing waiting for your reply.' }));
+
+    inProgressWrap.replaceChildren(
+      el('div', { class: 'section-head' },
+        el('h3', { text: 'In progress' }),
+        el('span', { class: 'muted', text: String(split.inProgress.length) })),
+      split.inProgress.length
+        ? el('ul', { class: 'list' }, split.inProgress.map((item) => (item.isRun
+          ? el('li', { class: 'item team-item' },
+            el('div', { class: 'head' },
+              el('button', {
+                type: 'button',
+                class: 'link-title',
+                onclick: () => (item.taskId ? open('task', item.taskId) : open('run', item.id)),
+                text: `${item.kind} · ${item.title}`,
+              }),
+              el('span', { class: 'badge running', text: 'Running' })),
+            el('div', { class: 'meta' },
+              el('span', { text: `Started ${formatTime(item.run.started_at)}` }),
+              item.run.tool ? el('span', { text: `${item.run.tool}:${item.run.model}` }) : null),
+            el('div', { class: 'inline-actions' },
+              el('button', { type: 'button', onclick: () => open('run', item.id), text: 'Open run' }),
+              item.memberId ? el('button', { type: 'button', onclick: () => open('member', item.memberId), text: 'Member' }) : null))
+          : recurringTaskRow(item, itemOpts))))
+        : el('p', { class: 'muted', text: 'Nothing running right now.' }));
+
+    keepingAnEyeWrap.replaceChildren(
+      el('div', { class: 'section-head' },
+        el('h3', { text: 'Keeping an eye on' }),
+        el('span', { class: 'muted', text: String(split.keepingAnEye.length) })),
+      split.keepingAnEye.length
+        ? el('ul', { class: 'list' }, split.keepingAnEye.map((t) => recurringTaskRow(t, itemOpts)))
+        : el('p', { class: 'muted', text: 'No active recurring tasks.' }));
+
+    const watches = Array.isArray(team.watches) ? team.watches : [];
+    watchesWrap.replaceChildren(...presentChildren([
+      watches.length
+        ? el('details', { class: 'panel' },
+          el('summary', { text: `Watches (${watches.length})` }),
+          el('ul', { class: 'list' }, watches.map((w) => {
+            const wPaused = w.status === 'paused';
+            return el('li', { class: 'item team-item' },
+              el('div', { class: 'head' },
+                el('strong', { text: `${w.name}${w.metric ? ' [metric]' : ''}` }),
+                badge(wPaused ? 'paused' : 'active', wPaused ? 'Paused' : 'Active')),
+              el('div', { class: 'meta' },
+                el('span', { text: `every ${w.every_minutes} min` }),
+                w.last_change_at ? el('span', { text: `changed ${formatTime(w.last_change_at)}` }) : null),
+              w.last_output !== null && w.last_output !== undefined
+                ? el('p', { class: 'item-summary muted', text: `Latest: ${w.last_output}${w.previous_output ? ` (prev ${w.previous_output})` : ''}` })
+                : null,
+              w.last_error ? el('p', { class: 'inline-error', text: w.last_error }) : null,
+              el('div', { class: 'inline-actions' },
+                el('button', {
+                  type: 'button',
+                  text: wPaused ? 'Resume' : 'Pause',
+                  onclick: async () => {
+                    try {
+                      await api('POST', `/watches/${encodeURIComponent(w.id)}/${wPaused ? 'resume' : 'pause'}`, {});
+                      toast(wPaused ? 'Watch resumed' : 'Watch paused');
+                      changed();
+                      await refreshTeam({ silent: true });
+                    } catch (err) { showError(err); }
+                  },
+                }),
+                el('button', {
+                  type: 'button',
+                  class: 'primary',
+                  text: 'Run now',
+                  onclick: async () => {
+                    try {
+                      await api('POST', `/watches/${encodeURIComponent(w.id)}/run`, {});
+                      toast(`Watch "${w.name}" checked`);
+                      changed();
+                      await refreshTeam({ silent: true });
+                    } catch (err) { showError(err); }
+                  },
+                })));
+          })))
+        : null,
+    ]));
+
+    inactiveWrap.replaceChildren(...presentChildren([
+      split.inactive.length
+        ? el('details', { class: 'panel' },
+          el('summary', { text: `Paused & done (${split.inactive.length})` }),
+          el('ul', { class: 'list' }, split.inactive.map((t) => recurringTaskRow(t, itemOpts))))
+        : null,
+    ]));
+  };
+
+  togglePauseBtn.addEventListener('click', async () => {
+    const action = team.paused_at ? 'resume' : 'pause';
+    setError('');
+    togglePauseBtn.disabled = true;
+    try {
+      const updated = await api('POST', `/teams/${encoded}/${action}`, {});
+      team = { ...team, ...updated };
+      syncView();
+      toast(action === 'pause' ? 'Team paused' : 'Team resumed');
+      changed();
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+      syncView();
+    }
+  });
+
+  runTeamBtn.addEventListener('click', async () => {
+    setError('');
+    runTeamBtn.disabled = true;
+    runTeamBtn.textContent = 'Starting…';
+    try {
+      await api('POST', `/teams/${encoded}/run`, {});
+      toast(`Team "${team.name}" round started`);
+      changed();
+      setTimeout(() => { if (rootWrap.isConnected) refreshTeam({ silent: true }); }, 1000);
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+      syncView();
+    }
+  });
+
+  const schedulePoll = (initial = false) => {
+    clearTimeout(pollTimer);
+    if (!initial && !rootWrap.isConnected) return;
+    const teamRunning = runs.some((r) => !r.dry_run && r.status === 'running' && r.kind === 'team' && String(r.team_id) === String(team.id));
+    const fast = Boolean(pendingReply) || teamRunning;
+    pollTimer = setTimeout(async () => {
+      if (!rootWrap.isConnected) return;
+      if (!document.hidden) await refreshTeam({ silent: true });
+      schedulePoll();
+    }, fast ? FAST_POLL_MS : POLL_MS);
+  };
+
+  const refreshTeam = async ({ silent = false } = {}) => {
+    try {
+      const [nextTeam, nextMessages, nextRuns, nextOneOff] = await Promise.all([
+        api('GET', `/teams/${encoded}`),
+        api('GET', `/teams/${encoded}/messages?limit=200`).catch(() => null),
+        api('GET', '/runs?limit=100').catch(() => runs),
+        api('GET', `/tasks?done_since=${localDateParam()}`).catch(() => oneOffTasks),
+      ]);
+      if (!rootWrap.isConnected) return;
+      team = nextTeam;
+      messages = Array.isArray(nextMessages) ? nextMessages : (nextTeam.messages ?? []);
+      runs = Array.isArray(nextRuns) ? nextRuns : runs;
+      oneOffTasks = Array.isArray(nextOneOff) ? nextOneOff : oneOffTasks;
+      if (!isTeamThinking(messages, pendingReply)) pendingReply = null;
+      setError('');
+      syncView();
+    } catch (err) {
+      if (err instanceof Unauthorized) {
+        showError(err);
+        return;
+      }
+      if (!silent) {
+        setError(err.message);
+        showError(err);
+      } else if (err.status === 404) {
+        setError('This team no longer exists.');
+      }
+    }
+  };
+
+  const replyInput = el('textarea', {
+    rows: 3,
+    maxlength: 10000,
+    required: true,
+    placeholder: `Message ${team.lead?.name || team.name}…`,
+  });
+  const replyBtn = el('button', { type: 'submit', class: 'primary', text: 'Send' });
+  const sendReply = async () => {
+    setError('');
+    const text = replyInput.value.trim();
+    if (!text) {
+      setError('Message cannot be empty.');
+      replyInput.focus();
+      return;
+    }
+    replyBtn.disabled = true;
+    replyBtn.textContent = 'Sending…';
+    try {
+      const created = await api('POST', `/teams/${encoded}/messages`, { text });
+      replyInput.value = '';
+      if (!messages.some((m) => m.id === created.id)) messages = [...messages, created];
+      pendingReply = { afterId: created.id, sentAt: created.at };
+      syncView();
+      changed();
+      schedulePoll();
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+    } finally {
+      replyBtn.disabled = false;
+      replyBtn.textContent = 'Send';
+    }
+  };
+  replyInput.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (!replyBtn.disabled) sendReply();
+    }
+  });
+  const replyForm = el('form', {
+    class: 'form',
+    onsubmit: (e) => {
+      e.preventDefault();
+      sendReply();
+    },
+  },
+  field(`Talk to ${team.lead?.name || team.name}`, replyInput),
+  el('div', { class: 'actions' }, replyBtn));
+
+  syncView();
+  schedulePoll(true);
+
+  rootWrap.append(...presentChildren([
+    errorBanner,
+    el('div', { class: 'actions start' }, togglePauseBtn, runTeamBtn),
+    profileWrap,
+    el('section', {}, membersWrap),
+    proposalsWrap,
+    el('section', {}, el('h3', { text: 'Conversation' }), messagesWrap, replyForm),
+    el('section', {}, needsYouWrap),
+    el('section', {}, inProgressWrap),
+    el('section', {}, keepingAnEyeWrap),
+    watchesWrap,
+    inactiveWrap,
+    knownTeams.length > 1
+      ? el('p', {}, el('button', { type: 'button', onclick: () => open('teams'), text: 'All teams' }))
+      : null,
+  ]));
+
+  return [team.name, rootWrap];
+}
+
+// ---- Members & Agents ---------------------------------------------------------------------
+
+async function showMembers() {
+  const [members, teams, runs, oneOffTasks, recurringTasks, personas] = await Promise.all([
+    api('GET', '/members'),
+    api('GET', '/teams').catch(() => []),
+    api('GET', '/runs?limit=100').catch(() => []),
+    api('GET', `/tasks?done_since=${localDateParam()}`).catch(() => []),
+    api('GET', '/tasks?recurring=true').catch(() => []),
+    api('GET', '/personas').catch(() => []),
+  ]);
+  const teamList = Array.isArray(teams) ? teams : [];
+  const memberList = Array.isArray(members) ? members : [];
+  const personaList = Array.isArray(personas) ? personas : [];
+
+  // Fetch team views to grab each member's `last_run` summary.
+  const teamViews = await Promise.all(teamList.slice(0, 20).map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
+  const lastRunByMember = new Map();
+  const teamPausedMap = new Map();
+  for (const tv of teamViews) {
+    teamPausedMap.set(String(tv.id), Boolean(tv.paused_at));
+    for (const m of tv.members ?? []) {
+      if (m.last_run) lastRunByMember.set(String(m.id), m.last_run);
+    }
+  }
+
+  const enriched = memberList.map((m) => buildMemberState(
+    { ...m, last_run: m.last_run ?? lastRunByMember.get(String(m.id)) ?? null },
+    { runs, recurringTasks, oneOffTasks, teamPaused: m.team_id ? teamPausedMap.get(String(m.team_id)) : false },
+  ));
+
+  // Group members by team.
+  const groups = [];
+  const byTeam = new Map();
+  const independent = [];
+  for (const m of enriched) {
+    if (!m.teamId) independent.push(m);
+    else {
+      const key = String(m.teamId);
+      if (!byTeam.has(key)) byTeam.set(key, []);
+      byTeam.get(key).push(m);
+    }
+  }
+  const sortGroup = (arr) => arr.sort((a, b) => (b.lead - a.lead) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  for (const t of teamList) {
+    const arr = byTeam.get(String(t.id));
+    if (arr?.length) groups.push({ teamId: t.id, name: t.name, paused: Boolean(t.paused_at), members: sortGroup(arr) });
+  }
+  if (independent.length) groups.push({ teamId: null, name: 'Independent', paused: false, members: sortGroup(independent) });
+
+  // Quick form to start an ad-hoc agent run (POST /api/runs).
+  const runError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
+  const personaNames = personaList.map((p) => p.name);
+  const personaSelect = personaNames.length
+    ? el('select', {}, options(personaNames, personaNames[0]))
+    : el('input', { required: true, placeholder: 'Persona name' });
+  const memberSelect = el('select', {}, options(['', ...memberList.map((m) => m.name)], '', {
+    '': 'Ad-hoc (no member)',
+    ...Object.fromEntries(memberList.map((m) => [m.name, `${m.name}${m.team_name ? ` (${m.team_name})` : ''}`])),
+  }));
+  const modeSelect = el('select', {}, options(['', 'read', 'write'], '', { '': 'Default mode', read: 'read', write: 'write' }));
+  const sizeSelect = el('select', {}, options(['', 'small', 'medium', 'large'], '', { '': 'Default tier', small: 'small', medium: 'medium', large: 'large' }));
+  const taskInput = el('textarea', { required: true, rows: 3, placeholder: 'Describe the task for the agent…' });
+  const launchBtn = el('button', { type: 'submit', class: 'primary', text: 'Start agent' });
+  const runAgentForm = el('form', {
+    class: 'form',
+    onsubmit: async (e) => {
+      e.preventDefault();
+      runError.hidden = true;
+      const persona = personaSelect.value.trim();
+      const task = taskInput.value.trim();
+      if (!persona || !task) return;
+      launchBtn.disabled = true;
+      launchBtn.textContent = 'Starting…';
+      try {
+        const body = { persona, task };
+        if (memberSelect.value) body.member = memberSelect.value;
+        if (modeSelect.value) body.mode = modeSelect.value;
+        if (sizeSelect.value) body.size = sizeSelect.value;
+        const started = await api('POST', '/runs', body);
+        toast(`Run #${started.run_id} started`);
+        changed();
+        await open('run', started.run_id);
+      } catch (err) {
+        runError.textContent = err.message;
+        runError.hidden = false;
+        showError(err);
+      } finally {
+        launchBtn.disabled = false;
+        launchBtn.textContent = 'Start agent';
+      }
+    },
+  },
+  runError,
+  el('div', { class: 'row' }, field('Persona', personaSelect), field('Attribute to member', memberSelect)),
+  el('div', { class: 'row' }, field('Mode', modeSelect), field('Tier', sizeSelect)),
+  field('Task', taskInput),
+  el('div', { class: 'actions' }, launchBtn));
+
+  return ['Members & Agents',
+    el('details', { class: 'panel' }, el('summary', { text: 'Start agent run' }), runAgentForm),
+    groups.length
+      ? el('div', { class: 'stack' }, groups.map((g) => el('section', { class: 'team-group' },
+        el('h3', { class: 'team-group-head' },
+          g.teamId
+            ? el('button', { type: 'button', class: 'group-link', onclick: () => open('team', g.teamId), text: g.name })
+            : el('span', { text: g.name }),
+          el('span', { class: 'badge-group' },
+            g.paused ? el('span', { class: 'badge paused', text: 'Paused' }) : null,
+            el('span', { class: 'muted', text: String(g.members.length) }))),
+        el('ul', { class: 'list' }, g.members.map((m) => el('li', {}, memberCard(m)))))))
+      : el('p', { class: 'muted', text: 'No members yet. Create a team or add one with "crewboss member add <name>".' }),
+    personaList.length
+      ? el('details', { class: 'panel' },
+        el('summary', { text: `Configured personas (${personaList.length})` }),
+        el('ul', { class: 'list' }, personaList.map((p) => el('li', { class: 'item' },
+          el('div', { class: 'head' },
+            el('strong', { text: p.name }),
+            el('span', { class: 'badge-group' },
+              p.mode ? badge('active', p.mode) : null,
+              p.size ? badge('skipped', p.size) : null)),
+          el('div', { class: 'meta' },
+            p.dir ? el('span', { text: `dir: ${p.dir}` }) : null,
+            p.mod ? el('span', { text: `mod: ${p.mod}` }) : null,
+            p.error ? el('span', { text: `error: ${p.error}` }) : null)))))
+      : null];
+}
+
+async function showMember(id) {
+  const encoded = encodeURIComponent(id);
+  const [initialMember, initialMessages, initialRuns, initialOneOff, projectNames] = await Promise.all([
+    api('GET', `/members/${encoded}`),
+    api('GET', `/members/${encoded}/messages?limit=200`).catch(() => null),
+    api('GET', '/runs?limit=100').catch(() => []),
+    api('GET', `/tasks?member=${encoded}`).catch(() => []),
+    projectsMap().catch(() => new Map()),
+  ]);
+
+  let member = initialMember;
+  let messages = Array.isArray(initialMessages) ? initialMessages : (initialMember.messages ?? []);
+  let runs = Array.isArray(initialRuns) ? initialRuns : [];
+  let oneOffTasks = Array.isArray(initialOneOff) ? initialOneOff : [];
+  let pendingReply = null;
+  let pollTimer = null;
+
+  const rootWrap = el('div', { class: 'stack' });
+  const errorBanner = el('div', { class: 'inline-error', role: 'alert', hidden: true });
+  const setError = (msg) => {
+    errorBanner.textContent = msg || '';
+    errorBanner.hidden = !msg;
+  };
+
+  const togglePauseBtn = el('button', { type: 'button' });
+  const runShiftBtn = el('button', { type: 'button', class: 'primary', text: 'Run shift now' });
+  const profileWrap = el('div');
+  const workWrap = el('div');
+  const proposalsWrap = el('div');
+  const tasksWrap = el('div');
+  const messagesWrap = el('div');
+  const runsWrap = el('div');
+
+  const syncView = () => {
+    const now = Date.now();
+    const state = buildMemberState(member, { runs, recurringTasks: member.tasks ?? [], oneOffTasks });
+    const thinking = isTeamThinking(messages, pendingReply);
+    if (!thinking && pendingReply) pendingReply = null;
+    const shiftRunning = state.activeRuns.some((r) => r.kind === 'member');
+
+    togglePauseBtn.textContent = member.paused_at ? 'Resume' : 'Pause';
+    togglePauseBtn.disabled = false;
+    runShiftBtn.disabled = shiftRunning;
+    runShiftBtn.textContent = shiftRunning ? 'Running…' : 'Run shift now';
+
+    profileWrap.replaceChildren(el('div', { class: 'team-profile' },
+      el('div', { class: 'meta' },
+        member.lead ? el('span', { class: 'badge lead', text: 'Lead' }) : null,
+        state.state === 'working'
+          ? el('span', { class: 'badge running', text: 'Working' })
+          : member.paused_at
+            ? el('span', { class: 'badge paused', text: 'Paused' })
+            : el('span', { class: 'badge ok', text: 'Resting' }),
+        el('span', { text: `Role: ${member.role || 'none'}` }),
+        el('span', { text: `Mode: ${member.mode || 'role default'}` }),
+        el('span', { text: `Tier: ${member.size || 'role default'}` }),
+        member.team_id
+          ? el('button', {
+            type: 'button',
+            class: 'link-title',
+            onclick: () => open('team', member.team_id),
+            text: `Team: ${member.team_name || member.team_id}`,
+          })
+          : el('span', { text: 'No team' })),
+      el('div', { class: 'stack-tight' },
+        el('span', { class: 'muted', text: 'Last run summary' }),
+        el('p', { class: 'info-box', text: state.lastRunSummary || 'No completed runs yet.' }))));
+
+    workWrap.replaceChildren(...presentChildren([
+      state.activeRuns.length
+        ? el('section', {},
+          el('h3', { text: 'Current work' }),
+          el('ul', { class: 'list' }, state.activeRuns.map((run) => el('li', {},
+            el('button', { type: 'button', class: 'card', onclick: () => open('run', run.id) },
+              el('span', { class: 'head-line' },
+                el('span', { class: 'title', text: `${run.kind} · ${run.name}` }),
+                el('span', { class: 'badge running', text: 'Running' })),
+              el('span', { class: 'meta' },
+                el('span', { text: `Started ${formatTime(run.started_at)}` }),
+                run.tool ? el('span', { text: `${run.tool}:${run.model}` }) : null),
+              run.task ? el('span', { text: run.task }) : null)))))
+        : null,
+    ]));
+
+    const pendingProposals = (member.proposals ?? []).filter((p) => p && (!p.status || p.status === 'pending'));
+    proposalsWrap.replaceChildren(...presentChildren([
+      pendingProposals.length
+        ? el('section', {},
+          el('h3', { text: 'Pending role proposals' }),
+          el('ul', { class: 'list' }, pendingProposals.map((p) => proposalItem(p, { onDecided: () => refreshMember({ silent: true }), setError }))))
+        : null,
+    ]));
+
+    const openOneOff = oneOffTasks.filter((t) => !isRecurringTask(t) && t.status !== 'done' && t.status !== 'retired');
+    const recurring = sortRecurringTasks(member.tasks ?? []);
+    const itemOpts = { projectNames, runs, now, onUpdated: () => refreshMember({ silent: true }), setError };
+    tasksWrap.replaceChildren(
+      el('h3', { text: `Assigned tasks (${openOneOff.length} open · ${recurring.length} recurring)` }),
+      openOneOff.length
+        ? el('ul', { class: 'cards' }, openOneOff.map((t) => el('li', {}, taskCard(t, projectNames))))
+        : el('p', { class: 'muted', text: 'No open one-off tasks.' }),
+      recurring.length
+        ? el('ul', { class: 'list' }, recurring.map((t) => recurringTaskRow(t, itemOpts)))
+        : el('p', { class: 'muted', text: 'No recurring tasks.' }));
+
+    const ordered = orderMessages(messages);
+    messagesWrap.replaceChildren(...presentChildren([
+      ordered.length
+        ? el('ul', { class: 'list conv-messages' }, ordered.map((m) => messageItem(m, member.name)))
+        : el('p', { class: 'muted', text: 'No mailbox messages yet.' }),
+      thinking || shiftRunning
+        ? el('div', { class: 'thinking-indicator', role: 'status', 'aria-live': 'polite' },
+          el('span', { class: 'thinking-pulse', 'aria-hidden': 'true' }),
+          el('span', { text: `${member.name} is working on your message…` }))
+        : null,
+    ]));
+
+    const recentRuns = Array.isArray(member.runs) ? member.runs : [];
+    runsWrap.replaceChildren(recentRuns.length
+      ? el('ul', { class: 'list' }, recentRuns.map(runSummaryItem))
+      : el('p', { class: 'muted', text: 'No runs yet.' }));
+  };
+
+  togglePauseBtn.addEventListener('click', async () => {
+    const action = member.paused_at ? 'resume' : 'pause';
+    setError('');
+    togglePauseBtn.disabled = true;
+    try {
+      const updated = await api('POST', `/members/${encoded}/${action}`, {});
+      member = { ...member, ...updated };
+      syncView();
+      toast(action === 'pause' ? 'Member paused' : 'Member resumed');
+      changed();
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+      syncView();
+    }
+  });
+
+  runShiftBtn.addEventListener('click', async () => {
+    setError('');
+    runShiftBtn.disabled = true;
+    runShiftBtn.textContent = 'Starting…';
+    try {
+      await api('POST', `/members/${encoded}/run`, {});
+      toast(`Shift started for ${member.name}`);
+      changed();
+      setTimeout(() => { if (rootWrap.isConnected) refreshMember({ silent: true }); }, 1000);
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+      syncView();
+    }
+  });
+
+  const refreshMember = async ({ silent = false } = {}) => {
+    try {
+      const [nextMember, nextMessages, nextRuns, nextOneOff] = await Promise.all([
+        api('GET', `/members/${encoded}`),
+        api('GET', `/members/${encoded}/messages?limit=200`).catch(() => null),
+        api('GET', '/runs?limit=100').catch(() => runs),
+        api('GET', `/tasks?member=${encoded}`).catch(() => oneOffTasks),
+      ]);
+      if (!rootWrap.isConnected) return;
+      member = nextMember;
+      messages = Array.isArray(nextMessages) ? nextMessages : (nextMember.messages ?? []);
+      runs = Array.isArray(nextRuns) ? nextRuns : runs;
+      oneOffTasks = Array.isArray(nextOneOff) ? nextOneOff : oneOffTasks;
+      if (!isTeamThinking(messages, pendingReply)) pendingReply = null;
+      setError('');
+      syncView();
+    } catch (err) {
+      if (err instanceof Unauthorized) {
+        showError(err);
+        return;
+      }
+      if (!silent) {
+        setError(err.message);
+        showError(err);
+      } else if (err.status === 404) {
+        setError('This member no longer exists.');
+      }
+    }
+  };
+
+  const replyInput = el('textarea', {
+    rows: 3,
+    maxlength: 10000,
+    required: true,
+    placeholder: `Send a mailbox message to ${member.name}…`,
+  });
+  const replyBtn = el('button', { type: 'submit', class: 'primary', text: 'Send' });
+  const sendReply = async () => {
+    setError('');
+    const text = replyInput.value.trim();
+    if (!text) {
+      setError('Message cannot be empty.');
+      replyInput.focus();
+      return;
+    }
+    replyBtn.disabled = true;
+    replyBtn.textContent = 'Sending…';
+    try {
+      const created = await api('POST', `/members/${encoded}/messages`, { text });
+      replyInput.value = '';
+      if (!messages.some((m) => m.id === created.id)) messages = [...messages, created];
+      pendingReply = { afterId: created.id, sentAt: created.at };
+      syncView();
+      toast(`Message delivered to ${member.name}`);
+      changed();
+    } catch (err) {
+      setError(err.message);
+      showError(err);
+    } finally {
+      replyBtn.disabled = false;
+      replyBtn.textContent = 'Send';
+    }
+  };
+  replyInput.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      if (!replyBtn.disabled) sendReply();
+    }
+  });
+  const replyForm = el('form', {
+    class: 'form',
+    onsubmit: (e) => {
+      e.preventDefault();
+      sendReply();
+    },
+  },
+  field(`Message ${member.name}`, replyInput),
+  el('div', { class: 'actions' }, replyBtn));
+
+  const schedulePoll = (initial = false) => {
+    clearTimeout(pollTimer);
+    if (!initial && !rootWrap.isConnected) return;
+    pollTimer = setTimeout(async () => {
+      if (!rootWrap.isConnected) return;
+      if (!document.hidden) await refreshMember({ silent: true });
+      schedulePoll();
+    }, pendingReply ? FAST_POLL_MS : POLL_MS);
+  };
+
+  syncView();
+  schedulePoll(true);
+
+  rootWrap.append(...presentChildren([
+    errorBanner,
+    el('div', { class: 'actions start' }, togglePauseBtn, runShiftBtn),
+    profileWrap,
+    workWrap,
+    proposalsWrap,
+    el('section', { class: 'stack' }, tasksWrap),
+    el('section', {}, el('h3', { text: 'Mailbox' }), messagesWrap, replyForm),
+    el('section', {}, el('h3', { text: 'Recent runs' }), runsWrap),
+    el('div', { class: 'actions start' },
+      member.team_id ? el('button', { type: 'button', onclick: () => open('team', member.team_id), text: `Team ${member.team_name || member.team_id}` }) : null,
+      el('button', { type: 'button', onclick: () => open('members'), text: 'All members' })),
+  ]));
+
+  return [`${member.lead ? '★ ' : ''}${member.name}`, rootWrap];
+}
+
+// ---- One-off Tasks ------------------------------------------------------------------------
 
 async function showTasks(project = '', status = 'all') {
   const query = new URLSearchParams({ status });
@@ -295,17 +1330,20 @@ async function showTasks(project = '', status = 'all') {
     open('tasks', filter.value.trim(), statusSelect.value);
   } }, field('Project', filter, { grow: true }), field('Status', statusSelect), el('button', { type: 'submit', text: 'Filter' }));
 
-  const columns = Object.keys(STATUS_LABELS).filter((s) => status === 'all' || s === status).map((s) => {
+  const shownStatuses = status === 'all' ? [...ONE_OFF_COLUMNS, ...(tasks.some((t) => t.status === 'paused') ? ['paused'] : [])] : [status];
+  const columns = shownStatuses.map((s) => {
     const items = tasks.filter((t) => t.status === s);
     return el('section', { class: 'column', 'aria-labelledby': `col-${s}` },
-      el('h3', { id: `col-${s}` }, STATUS_LABELS[s], ' ', el('span', { class: 'muted', text: String(items.length) })),
+      el('h3', { id: `col-${s}` }, STATUS_LABELS[s] ?? s, ' ', el('span', { class: 'muted', text: String(items.length) })),
       items.length
         ? el('ul', { class: 'cards' }, items.map((task) => el('li', {}, taskCard(task, projectNames))))
         : el('p', { class: 'muted', text: 'No tasks.' }));
   });
 
   return ['Tasks',
-    el('div', { class: 'actions start' }, el('button', { type: 'button', class: 'primary', onclick: () => open('newTask', project), text: 'New task' })),
+    el('div', { class: 'actions start' },
+      el('button', { type: 'button', class: 'primary', onclick: () => open('newTask', project), text: 'New task' }),
+      el('button', { type: 'button', onclick: () => open('recurring'), text: 'Recurring tasks' })),
     filterForm,
     el('div', { class: 'stack' }, columns)];
 }
@@ -314,44 +1352,248 @@ function taskCard(task, projectNames) {
   return el('button', { type: 'button', class: 'card', onclick: () => open('task', task.id) },
     el('span', { class: 'title', text: task.title }),
     el('span', { class: 'meta' },
-      el('span', { text: projectNameOf(task.project, projectNames, task.project_name) }),
+      task.project ? el('span', { text: projectNameOf(task.project, projectNames, task.project_name) }) : null,
       task.priority ? badge(task.priority) : null,
-      el('span', { text: task.assignee || 'unassigned' })));
+      el('span', { text: task.member_name || 'unassigned' })));
 }
 
 async function showNewTask(project = '') {
+  const members = await api('GET', '/members').catch(() => []);
+  const memberList = Array.isArray(members) ? members : [];
+  const memberLabels = {
+    '': 'Unassigned',
+    ...Object.fromEntries(memberList.map((m) => [m.id, `${m.name}${m.team_name ? ` (${m.team_name})` : ''}`])),
+  };
   const inputs = {
     project: el('input', { required: true, value: project, autocomplete: 'off' }),
     title: el('input', { required: true, autocomplete: 'off' }),
     priority: el('select', {}, options(PRIORITIES, 'medium')),
-    assignee: el('input', { autocomplete: 'off' }),
+    member: el('select', {}, options(['', ...memberList.map((m) => m.id)], '', memberLabels)),
     notes: el('textarea'),
   };
   const form = el('form', { class: 'form', onsubmit: async (e) => {
     e.preventDefault();
     try {
-      const { id } = await api('POST', '/tasks', {
-        project: inputs.project.value, title: inputs.title.value, priority: inputs.priority.value,
-        assignee: inputs.assignee.value, notes: inputs.notes.value,
-      });
+      const body = {
+        project: inputs.project.value.trim(),
+        title: inputs.title.value.trim(),
+        priority: inputs.priority.value,
+        notes: inputs.notes.value,
+      };
+      if (inputs.member.value) body.member = inputs.member.value;
+      const { id } = await api('POST', '/tasks', body);
       toast(`Task ${id} created`);
       changed();
       await open('task', id);
     } catch (err) { showError(err); }
   } },
   el('div', { class: 'row' }, field('Project', inputs.project), field('Title', inputs.title)),
-  el('div', { class: 'row' }, field('Priority', inputs.priority), field('Assignee', inputs.assignee)),
+  el('div', { class: 'row' }, field('Priority', inputs.priority), field('Member', inputs.member)),
   field('Notes', inputs.notes),
   el('div', { class: 'actions' }, el('button', { type: 'submit', class: 'primary', text: 'Create task' })));
   return ['New task', form];
 }
 
+// ---- Recurring Tasks ----------------------------------------------------------------------
+
+function recurringTaskCard(task, projectNames, runs, now) {
+  const info = taskStatusOf(task);
+  const running = isTaskRunning(task, runs);
+  const summary = taskLastRunSummary(task);
+  const nextText = formatTaskNextCheck(task, now, runs);
+  const cadence = formatTaskCadence(task);
+  return el('button', {
+    type: 'button',
+    class: `card team-card${info.waiting ? ' task-waiting' : ''}`,
+    onclick: () => open('task', task.id),
+  },
+  el('span', { class: 'head-line' },
+    el('span', { class: 'title', text: task.title || task.name || task.id }),
+    el('span', { class: 'badge-group' },
+      recurringStatusBadge(task),
+      running ? el('span', { class: 'badge running', text: 'Running' }) : null)),
+  el('span', { class: 'meta' },
+    task.member_name ? el('span', { text: task.member_name }) : null,
+    cadence ? el('span', { text: cadence }) : null,
+    el('span', { text: `Next: ${nextText}` }),
+    task.mode ? el('span', { text: `${task.mode} mode` }) : null,
+    task.project ? el('span', { text: `Project ${projectNameOf(task.project, projectNames, task.project_name)}` }) : null,
+    task.source && task.source !== 'store' ? el('span', { text: task.source }) : null),
+  running
+    ? el('span', { class: 'item-summary', text: summary ? `Run in progress… Last: ${summary}` : 'Run in progress…' })
+    : summary
+      ? el('span', { class: 'item-summary muted', text: summary })
+      : el('span', { class: 'item-summary muted', text: task.last_run_at ? `Last run ${formatTime(task.last_run_at)}` : 'Never run.' }));
+}
+
+async function showRecurring(status = 'all') {
+  const query = new URLSearchParams({ recurring: 'true' });
+  if (status && status !== 'all') query.set('status', status);
+  const [initialTasks, teams, members, initialRuns, projectNames] = await Promise.all([
+    api('GET', `/tasks?${query}`),
+    api('GET', '/teams').catch(() => []),
+    api('GET', '/members').catch(() => []),
+    api('GET', '/runs?limit=100').catch(() => []),
+    projectsMap().catch(() => new Map()),
+  ]);
+  const teamList = Array.isArray(teams) ? teams : [];
+  const memberList = Array.isArray(members) ? members : [];
+  let runs = Array.isArray(initialRuns) ? initialRuns : [];
+
+  const formError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
+  const setFormError = (msg) => {
+    formError.textContent = msg || '';
+    formError.hidden = !msg;
+  };
+  const titleInput = el('input', { required: true, autocomplete: 'off', placeholder: 'Short title for the recurring task' });
+  const goalInput = el('textarea', { required: true, rows: 3, placeholder: 'Describe what this recurring task should check or maintain…' });
+  const memberSelect = memberList.length
+    ? el('select', { required: true }, options(memberList.map((m) => m.id), memberList[0].id,
+      Object.fromEntries(memberList.map((m) => [m.id, `${m.name}${m.team_name ? ` (${m.team_name})` : ''}`]))))
+    : el('input', { required: true, placeholder: 'Member name (create a member first)' });
+  const cadenceType = el('select', {}, options(['adaptive', 'every_minutes', 'schedule'], 'adaptive', {
+    adaptive: 'Adaptive',
+    every_minutes: 'Every N minutes',
+    schedule: 'OnCalendar schedule',
+  }));
+  const cadenceValue = el('input', { autocomplete: 'off', placeholder: 'e.g. 60 or Mon *-*-* 09:00:00', disabled: true });
+  cadenceType.addEventListener('change', () => {
+    cadenceValue.disabled = cadenceType.value === 'adaptive';
+    cadenceValue.placeholder = cadenceType.value === 'every_minutes' ? 'Minutes (1..10080)' : 'e.g. daily or Mon *-*-* 09:00:00';
+  });
+  const modeSelect = el('select', {}, options(['read', 'write'], 'read', {
+    read: 'Read (investigate & propose)',
+    write: 'Write (may make changes)',
+  }));
+  const submitBtn = el('button', { type: 'submit', class: 'primary', text: 'Create recurring task' });
+  const createForm = el('form', {
+    class: 'form',
+    onsubmit: async (e) => {
+      e.preventDefault();
+      setFormError('');
+      const title = titleInput.value.trim();
+      const goal = goalInput.value.trim();
+      const member = memberSelect.value.trim();
+      if (!title || !goal || !member) {
+        setFormError('Title, member and goal are required.');
+        return;
+      }
+      const body = { title, goal, member, mode: modeSelect.value };
+      if (cadenceType.value === 'adaptive') body.adaptive = true;
+      else if (cadenceType.value === 'every_minutes') {
+        const mins = Number.parseInt(cadenceValue.value.trim(), 10);
+        if (!Number.isFinite(mins) || mins < 1) {
+          setFormError('Enter a valid number of minutes.');
+          return;
+        }
+        body.every_minutes = mins;
+      } else {
+        const sched = cadenceValue.value.trim();
+        if (!sched) {
+          setFormError('Schedule expression is required.');
+          return;
+        }
+        body.schedule = sched;
+      }
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Creating…';
+      try {
+        const created = await api('POST', '/tasks', body);
+        toast(`Recurring task "${created.title}" created`);
+        changed();
+        await open('task', created.id);
+      } catch (err) {
+        setFormError(err.message);
+        showError(err);
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Create recurring task';
+      }
+    },
+  },
+  formError,
+  el('div', { class: 'row' }, field('Title', titleInput), field('Member', memberSelect)),
+  field('Goal', goalInput),
+  el('div', { class: 'row' }, field('Cadence', cadenceType), field('Interval / schedule', cadenceValue), field('Mode', modeSelect)),
+  el('div', { class: 'actions' }, submitBtn));
+
+  const statusSelect = el('select', { onchange: () => open('recurring', statusSelect.value) },
+    options(Object.keys(RECURRING_STATUS_FILTER), status || 'all', RECURRING_STATUS_FILTER));
+
+  const pollError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
+  const listWrap = el('div', { class: 'stack' });
+  const renderList = (tasks) => {
+    const now = Date.now();
+    const visible = Array.isArray(tasks) ? tasks : [];
+    if (!visible.length) {
+      listWrap.replaceChildren(el('p', { class: 'muted', text: status && status !== 'all' ? `No ${status} recurring tasks.` : 'No recurring tasks yet.' }));
+      return;
+    }
+    const groups = groupRecurringTasksByTeam(visible, teamList);
+    listWrap.replaceChildren(...groups.map((group) => el('section', { class: 'team-group' },
+      el('h3', { class: 'team-group-head' },
+        group.teamId
+          ? el('button', { type: 'button', class: 'group-link', onclick: () => open('team', group.teamId), text: group.name })
+          : el('span', { text: group.name }),
+        el('span', { class: 'muted', text: String(group.tasks.length) })),
+      el('ul', { class: 'list' }, group.tasks.map((t) => el('li', {}, recurringTaskCard(t, projectNames, runs, now)))))));
+  };
+  renderList(initialTasks);
+
+  const poll = setInterval(async () => {
+    if (!listWrap.isConnected) {
+      clearInterval(poll);
+      return;
+    }
+    if (document.hidden) return;
+    try {
+      const [freshTasks, freshRuns] = await Promise.all([
+        api('GET', `/tasks?${query}`),
+        api('GET', '/runs?limit=100').catch(() => runs),
+      ]);
+      if (!listWrap.isConnected) return;
+      runs = Array.isArray(freshRuns) ? freshRuns : runs;
+      pollError.hidden = true;
+      pollError.textContent = '';
+      renderList(freshTasks);
+    } catch (err) {
+      if (err instanceof Unauthorized) {
+        clearInterval(poll);
+        showError(err);
+        return;
+      }
+      pollError.textContent = `Could not refresh recurring tasks: ${err.message}`;
+      pollError.hidden = false;
+    }
+  }, POLL_MS);
+
+  return ['Recurring tasks',
+    el('details', { class: 'panel' }, el('summary', { text: 'New recurring task' }), createForm),
+    el('div', { class: 'toolbar' }, field('Status', statusSelect)),
+    pollError,
+    listWrap];
+}
+
+// ---- Unified Task Detail (one-off or recurring) -------------------------------------------
+
 async function showTask(id) {
-  const [task, projectNames] = await Promise.all([api('GET', `/tasks/${encodeURIComponent(id)}`), projectsMap()]);
+  const encoded = encodeURIComponent(id);
+  const [task, projectNames, members] = await Promise.all([
+    api('GET', `/tasks/${encoded}`),
+    projectsMap().catch(() => new Map()),
+    api('GET', '/members').catch(() => []),
+  ]);
+  if (isRecurringTask(task)) return showRecurringTaskDetail(task, projectNames);
+
+  const memberList = Array.isArray(members) ? members : [];
+  const memberLabels = {
+    '': 'Unassigned',
+    ...Object.fromEntries(memberList.map((m) => [m.id, `${m.name}${m.team_name ? ` (${m.team_name})` : ''}`])),
+  };
   const projectName = projectNameOf(task.project, projectNames, task.project_name);
   const save = async (changes, message) => {
     try {
-      await api('PATCH', `/tasks/${encodeURIComponent(id)}`, changes);
+      await api('PATCH', `/tasks/${encoded}`, changes);
       toast(message);
       changed();
       await open('task', id);
@@ -361,25 +1603,44 @@ async function showTask(id) {
     title: el('input', { required: true, value: task.title }),
     status: el('select', {}, options(Object.keys(STATUS_LABELS), task.status, STATUS_LABELS)),
     priority: el('select', {}, options(PRIORITIES, task.priority)),
-    assignee: el('input', { value: task.assignee }),
+    member: el('select', {}, options(['', ...memberList.map((m) => m.id)], task.member_id ?? '', memberLabels)),
     notes: el('textarea', { text: task.notes }),
   };
   const edit = el('form', { class: 'form', onsubmit: (e) => {
     e.preventDefault();
-    save(Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, v.value])), 'Task saved');
+    save({
+      title: inputs.title.value,
+      status: inputs.status.value,
+      priority: inputs.priority.value,
+      member: inputs.member.value || null,
+      notes: inputs.notes.value,
+    }, 'Task saved');
   } },
   field('Title', inputs.title),
-  el('div', { class: 'row' }, field('Status', inputs.status), field('Priority', inputs.priority), field('Assignee', inputs.assignee)),
+  el('div', { class: 'row' }, field('Status', inputs.status), field('Priority', inputs.priority), field('Member', inputs.member)),
   field('Notes', inputs.notes),
   el('div', { class: 'actions' },
-    task.status !== 'done' ? el('button', { type: 'button', onclick: () => save({ status: 'done' }, 'Task done'), text: 'Mark done' }) : null,
+    task.status !== 'done'
+      ? el('button', {
+        type: 'button',
+        onclick: async () => {
+          try {
+            await api('POST', `/tasks/${encoded}/done`, {});
+            toast('Task done');
+            changed();
+            await open('task', id);
+          } catch (err) { showError(err); }
+        },
+        text: 'Mark done',
+      })
+      : null,
     el('button', { type: 'submit', class: 'primary', text: 'Save' })));
 
   const comment = el('textarea', { required: true });
   const commentForm = el('form', { class: 'form', onsubmit: async (e) => {
     e.preventDefault();
     try {
-      await api('POST', `/tasks/${encodeURIComponent(id)}/comments`, { body: comment.value });
+      await api('POST', `/tasks/${encoded}/comments`, { text: comment.value });
       toast('Comment added');
       await open('task', id);
     } catch (err) { showError(err); }
@@ -387,7 +1648,13 @@ async function showTask(id) {
 
   const comments = task.comments ?? [];
   return [`${task.id} · ${task.title}`,
-    el('p', { class: 'meta' }, badge(task.status), el('span', { text: `Project ${projectName}` }), el('span', { text: `Created ${formatTime(task.created_at)}` })),
+    el('p', { class: 'meta' },
+      badge(task.status),
+      el('span', { text: `Project ${projectName}` }),
+      task.member_id
+        ? el('button', { type: 'button', class: 'link-title', onclick: () => open('member', task.member_id), text: `Member: ${task.member_name || task.member_id}` })
+        : el('span', { text: 'Unassigned' }),
+      el('span', { text: `Created ${formatTime(task.created_at)}` })),
     edit,
     el('h3', { text: 'Comments' }),
     comments.length
@@ -399,311 +1666,12 @@ async function showTask(id) {
     el('p', {}, el('button', { type: 'button', onclick: () => open('tasks', task.project), text: `All tasks of ${projectName}` }))];
 }
 
-// ---- Routines -----------------------------------------------------------------------------
+async function showRecurringTaskDetail(initialTask, projectNames) {
+  const encoded = encodeURIComponent(initialTask.id);
+  const initialMessages = await api('GET', `/tasks/${encoded}/messages?limit=200`).catch(() => null);
 
-async function showRoutines() {
-  const [routines, projectNames] = await Promise.all([api('GET', '/routines'), projectsMap()]);
-  if (!routines.length) {
-    return ['Routines', el('p', { class: 'muted', text: 'No routines in the configuration.' })];
-  }
-  return ['Routines', el('ul', { class: 'list' }, routines.map((r) => {
-    const button = el('button', { type: 'button', class: 'primary', disabled: r.running, text: r.running ? 'Running…' : 'Run now' });
-    button.addEventListener('click', async () => {
-      button.disabled = true;
-      button.textContent = 'Starting…';
-      try {
-        await api('POST', `/routines/${encodeURIComponent(r.name)}/run`);
-        toast(`${r.name} started`);
-        setTimeout(() => {
-          changed();
-          if (current?.[0] === 'routines') open('routines');
-        }, 1500);
-      } catch (err) {
-        showError(err);
-        button.disabled = false;
-        button.textContent = 'Run now';
-      }
-    });
-    const last = r.last;
-    return el('li', { class: 'item' },
-      el('div', { class: 'head' }, el('strong', { text: r.name }), button),
-      el('div', { class: 'meta' },
-        el('span', { text: r.enabled ? 'enabled' : 'disabled' }),
-        el('span', { text: r.schedule }),
-        el('span', { text: `next run ${r.next_run ? formatTime(r.next_run) : '—'}` }),
-        el('span', { text: r.choice }),
-        el('span', { text: `${r.mode} mode` }),
-        el('span', { text: `project ${projectNameOf(r.project, projectNames, r.project_name)}` })),
-      last
-        ? el('div', { class: 'meta' }, el('span', { text: 'Last run:' }), badge(last.status), el('span', { text: formatTime(last.started_at) }),
-          el('span', { text: formatDuration(last.duration_ms) }), last.summary ? el('span', { text: last.summary }) : null,
-          el('button', { type: 'button', onclick: () => open('run', last.id), text: 'Details' }))
-        : el('p', { class: 'muted', text: 'Never run.' }));
-  }))];
-}
-
-// ---- Duties -------------------------------------------------------------------------------
-
-const DUTY_POLL_MS = 5000;
-const DOT_FAST_POLL_MS = 2500;
-const DUTY_STATUS_FILTER = { all: 'All', active: 'Active', paused: 'Paused', done: 'Done' };
-
-function dutyBadge(duty) {
-  const info = dutyStatusOf(duty);
-  return el('span', { class: `badge ${info.badge}`, text: info.label });
-}
-
-/** Shared Pause / Resume action for a duty or dot responsibility. */
-async function toggleDutyPause(duty) {
-  const action = duty.status === 'active' ? 'pause' : 'resume';
-  const updated = await api('POST', `/duties/${encodeURIComponent(duty.id)}/${action}`, {});
-  return { action, updated };
-}
-
-/** Shared Run now action for a duty or dot responsibility. */
-async function triggerDutyRun(duty) {
-  return api('POST', `/duties/${encodeURIComponent(duty.id)}/run`, {});
-}
-
-/** Enrich listed duties with their latest run summary and running state when not already present. */
-async function enrichDuties(duties) {
-  const list = (Array.isArray(duties) ? duties : []).filter((d) => d && !isHomeDuty(d));
-  const targets = list.filter((d) => !Array.isArray(d.runs) && !d.last_run_summary && (d.last_run_at || d.status === 'active')).slice(0, 20);
-  if (!targets.length) return list;
-  const details = new Map();
-  await Promise.all(targets.map(async (d) => {
-    try {
-      const full = await api('GET', `/duties/${encodeURIComponent(d.id)}`);
-      details.set(d.id, full);
-    } catch {
-      // keep the summary row even if one detail lookup fails
-    }
-  }));
-  return list.map((d) => {
-    const full = details.get(d.id);
-    return full ? { ...d, runs: full.runs, messages: full.messages } : d;
-  });
-}
-
-function dutyCard(duty, projectNames, now) {
-  const info = dutyStatusOf(duty);
-  const running = isDutyRunning(duty);
-  const summary = dutyLastRunSummary(duty);
-  const nextText = formatDutyNextCheck(duty, now);
-  return el('button', {
-    type: 'button',
-    class: `card duty-card${info.waiting ? ' duty-waiting' : ''}`,
-    onclick: () => open('duty', duty.id),
-  },
-  el('span', { class: 'head-line' },
-    el('span', { class: 'title', text: duty.title }),
-    el('span', { class: 'badge-group' },
-      dutyBadge(duty),
-      running ? el('span', { class: 'badge running', text: 'Running' }) : null)),
-  el('span', { class: 'meta' },
-    el('span', { class: 'duty-mode', text: `${duty.mode} mode` }),
-    el('span', { text: `Next check: ${nextText}` }),
-    duty.project ? el('span', { text: `Project ${projectNameOf(duty.project, projectNames)}` }) : null,
-    duty.persona ? el('span', { text: `Persona ${duty.persona}` }) : null),
-  running
-    ? el('span', { class: 'duty-summary', text: summary ? `Run in progress… Last: ${summary}` : 'Run in progress…' })
-    : summary
-      ? el('span', { class: 'duty-summary muted', text: summary })
-      : el('span', { class: 'duty-summary muted', text: duty.last_run_at ? `Last run ${formatTime(duty.last_run_at)}` : 'Never run.' }));
-}
-
-async function fetchDotsQuietly() {
-  if (!dotsSupported) return [];
-  try {
-    const list = await api('GET', '/dots');
-    const arr = Array.isArray(list) ? list : [];
-    setDotsState(true, arr);
-    return arr;
-  } catch (err) {
-    if (err instanceof Unauthorized) throw err;
-    if (isDotsApiMissing(err)) {
-      setDotsState(false, []);
-      return [];
-    }
-    return knownDots;
-  }
-}
-
-async function showDuties(status = 'all') {
-  const query = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
-  const [rawDuties, projectNames, initialDots] = await Promise.all([
-    api('GET', `/duties${query}`),
-    projectsMap().catch(() => new Map()),
-    fetchDotsQuietly(),
-  ]);
-  const initialDuties = await enrichDuties(rawDuties);
-  let dots = initialDots;
-
-  const formError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
-  const setFormError = (msg) => {
-    formError.textContent = msg || '';
-    formError.hidden = !msg;
-  };
-  const goalInput = el('textarea', { required: true, rows: 3, placeholder: 'Describe the ongoing goal…' });
-  const titleInput = el('input', { autocomplete: 'off', placeholder: 'Optional short title (derived from goal if blank)' });
-  const modeSelect = el('select', {}, options(['read', 'write'], 'read', {
-    read: 'Read (investigate & propose)',
-    write: 'Write (may make changes)',
-  }));
-  const dotSelect = dotsSupported && dots.length
-    ? el('select', {}, options(['', ...dots.map((d) => d.id)], '', {
-      '': 'No dot',
-      ...Object.fromEntries(dots.map((d) => [d.id, d.name])),
-    }))
-    : null;
-  const submitBtn = el('button', { type: 'submit', class: 'primary', text: 'Create duty' });
-  const createForm = el('form', {
-    class: 'form',
-    onsubmit: async (e) => {
-      e.preventDefault();
-      setFormError('');
-      const goal = goalInput.value.trim();
-      const title = titleInput.value.trim();
-      if (!goal) {
-        setFormError('Goal is required.');
-        goalInput.focus();
-        return;
-      }
-      submitBtn.disabled = true;
-      submitBtn.textContent = 'Creating…';
-      try {
-        const body = { goal, mode: modeSelect.value };
-        if (title) body.title = title;
-        if (dotSelect && dotSelect.value) body.dot = dotSelect.value;
-        const created = await api('POST', '/duties', body);
-        toast(`Duty "${created.title}" created`);
-        changed();
-        await open('duty', created.id);
-      } catch (err) {
-        setFormError(err.message);
-        showError(err);
-      } finally {
-        submitBtn.disabled = false;
-        submitBtn.textContent = 'Create duty';
-      }
-    },
-  },
-  formError,
-  field('Goal', goalInput),
-  el('div', { class: 'row' },
-    field('Title (optional)', titleInput),
-    field('Mode', modeSelect),
-    dotSelect ? field('Dot (optional)', dotSelect) : null),
-  el('div', { class: 'actions' }, submitBtn));
-
-  const statusSelect = el('select', { onchange: () => open('duties', statusSelect.value) },
-    options(Object.keys(DUTY_STATUS_FILTER), status || 'all', DUTY_STATUS_FILTER));
-
-  const pollError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
-  const listWrap = el('div', { class: 'stack' });
-  const renderList = (duties) => {
-    const now = Date.now();
-    const visible = (Array.isArray(duties) ? duties : []).filter((d) => d && !isHomeDuty(d));
-    if (!visible.length) {
-      listWrap.replaceChildren(el('p', { class: 'muted', text: status && status !== 'all' ? `No ${status} duties.` : 'No duties yet.' }));
-      return;
-    }
-    if (dotsSupported) {
-      const groups = groupDutiesByDot(visible, dots);
-      listWrap.replaceChildren(...groups.map((group) => el('section', { class: 'duty-group' },
-        el('h3', { class: 'duty-group-head' },
-          group.dotId
-            ? el('button', { type: 'button', class: 'duty-group-link', onclick: () => open('dot', group.dotId), text: group.name })
-            : el('span', { text: group.name }),
-          el('span', { class: 'muted', text: String(group.duties.length) })),
-        el('ul', { class: 'list' }, group.duties.map((d) => el('li', {}, dutyCard(d, projectNames, now)))))));
-      return;
-    }
-    const sorted = sortDuties(visible);
-    listWrap.replaceChildren(el('ul', { class: 'list' }, sorted.map((d) => el('li', {}, dutyCard(d, projectNames, now)))));
-  };
-  renderList(initialDuties);
-
-  const poll = setInterval(async () => {
-    if (!listWrap.isConnected) {
-      clearInterval(poll);
-      return;
-    }
-    if (document.hidden) return;
-    try {
-      const [freshDuties, freshDots] = await Promise.all([
-        api('GET', `/duties${query}`).then(enrichDuties),
-        fetchDotsQuietly(),
-      ]);
-      if (!listWrap.isConnected) return;
-      dots = freshDots;
-      pollError.hidden = true;
-      pollError.textContent = '';
-      renderList(freshDuties);
-    } catch (err) {
-      if (err instanceof Unauthorized) {
-        clearInterval(poll);
-        showError(err);
-        return;
-      }
-      if (isDutiesApiMissing(err)) {
-        clearInterval(poll);
-        setDutiesSupported(false);
-        return;
-      }
-      pollError.textContent = `Could not refresh duties: ${err.message}`;
-      pollError.hidden = false;
-    }
-  }, DUTY_POLL_MS);
-
-  return ['Duties',
-    el('details', { class: 'panel' }, el('summary', { text: 'New duty' }), createForm),
-    el('div', { class: 'toolbar' }, field('Status', statusSelect)),
-    pollError,
-    listWrap];
-}
-
-function dutyMessageItem(msg) {
-  const meta = dutyMessageMeta(msg);
-  return el('li', { class: meta.itemClass },
-    el('div', { class: 'meta' },
-      el('strong', { text: meta.senderLabel }),
-      meta.kindLabel ? el('span', { class: meta.badgeClass, text: `${meta.kindMarker} ${meta.kindLabel}` }) : null,
-      el('span', { text: formatTime(msg.at) }),
-      meta.role === 'user' ? el('span', { class: 'muted', text: msg.read_at ? 'read' : 'unread' }) : null),
-    el('p', { class: 'duty-msg-text', text: msg.text }));
-}
-
-function dutyRunItem(run) {
-  const started = parseTime(run.started_at);
-  const finished = parseTime(run.finished_at);
-  const duration = Number.isFinite(started) && Number.isFinite(finished) ? formatDuration(finished - started) : null;
-  const actions = Array.isArray(run.actions) ? run.actions.filter(Boolean) : [];
-  return el('li', { class: 'item' },
-    el('div', { class: 'head' },
-      el('div', { class: 'meta' },
-        badge(run.status),
-        el('span', { text: formatTime(run.started_at) }),
-        duration ? el('span', { text: duration }) : null)),
-    el('p', {
-      class: run.summary ? '' : 'muted',
-      text: run.summary || (run.status === 'running' ? 'Run in progress…' : 'No summary.'),
-    }),
-    actions.length
-      ? el('ul', { class: 'duty-actions-list' }, actions.map((action) => el('li', { text: action })))
-      : null);
-}
-
-async function showDuty(id) {
-  const encoded = encodeURIComponent(id);
-  const [initialDuty, initialMessages, projectNames] = await Promise.all([
-    api('GET', `/duties/${encoded}`),
-    api('GET', `/duties/${encoded}/messages?limit=200`).catch(() => null),
-    projectsMap().catch(() => new Map()),
-  ]);
-
-  let duty = initialDuty;
-  let messages = Array.isArray(initialMessages) ? initialMessages : (initialDuty.messages ?? []);
+  let task = initialTask;
+  let messages = Array.isArray(initialMessages) ? initialMessages : (initialTask.messages ?? []);
 
   const rootWrap = el('div', { class: 'stack' });
   const errorBanner = el('div', { class: 'inline-error', role: 'alert', hidden: true });
@@ -715,11 +1683,13 @@ async function showDuty(id) {
   const statusWrap = el('div', { class: 'stack-tight' });
   const toggleBtn = el('button', { type: 'button' });
   const runBtn = el('button', { type: 'button', class: 'primary' });
-  const deleteBtn = el('button', { type: 'button', class: 'danger', text: 'Delete' });
+  const wakeBtn = el('button', { type: 'button', text: 'Wake' });
+  const isStoreOwned = task.source === 'store';
+  const deleteBtn = isStoreOwned ? el('button', { type: 'button', class: 'danger', text: 'Delete' }) : null;
   const cancelDeleteBtn = el('button', { type: 'button', text: 'Cancel' });
   const confirmDeleteBtn = el('button', { type: 'button', class: 'danger', text: 'Confirm delete' });
   const confirmBar = el('div', { class: 'confirm-bar', role: 'region', 'aria-label': 'Confirm delete', hidden: true },
-    el('span', { text: 'Delete this duty and all its runs and messages?' }),
+    el('span', { text: 'Delete this recurring task and all its messages?' }),
     el('div', { class: 'actions' }, cancelDeleteBtn, confirmDeleteBtn));
 
   const settingsWrap = el('div');
@@ -728,72 +1698,76 @@ async function showDuty(id) {
 
   const syncView = () => {
     const now = Date.now();
-    const info = dutyStatusOf(duty);
-    const running = isDutyRunning(duty);
-    const nextText = formatDutyNextCheck(duty, now);
+    const info = taskStatusOf(task);
+    const running = isTaskRunning(task);
+    const nextText = formatTaskNextCheck(task, now);
+    const cadence = formatTaskCadence(task);
 
     statusWrap.replaceChildren(...presentChildren([
       el('p', { class: 'meta' },
-        dutyBadge(duty),
+        recurringStatusBadge(task),
         running ? el('span', { class: 'badge running', text: 'Running' }) : null,
-        el('span', { text: `${duty.mode} mode` }),
-        el('span', { text: `Next check: ${nextText}`, title: duty.next_check_at ? formatTime(duty.next_check_at) : '' }),
-        el('span', { text: `ID ${duty.id}` })),
+        el('span', { text: `${task.mode} mode` }),
+        cadence ? el('span', { text: cadence }) : null,
+        el('span', { text: `Next: ${nextText}`, title: task.next_check_at ? formatTime(task.next_check_at) : '' }),
+        el('span', { text: `ID ${task.id}` })),
       info.waiting
-        ? el('div', { class: 'duty-callout', role: 'status' },
+        ? el('div', { class: 'waiting-callout', role: 'status' },
           'Waiting for your reply. Scheduled checks resume as soon as you answer below.')
         : null,
     ]));
 
-    toggleBtn.textContent = duty.status === 'active' ? 'Pause' : 'Resume';
-    toggleBtn.disabled = false;
-    runBtn.disabled = running;
+    toggleBtn.textContent = task.status === 'paused' ? 'Resume' : 'Pause';
+    toggleBtn.disabled = task.status === 'done' || task.status === 'retired';
+    runBtn.disabled = running || task.status === 'retired';
     runBtn.textContent = running ? 'Running…' : 'Run now';
+    wakeBtn.disabled = task.status !== 'open';
 
-    const dotMatch = dotsSupported && duty.dot_id
-      ? knownDots.find((d) => d.id === duty.dot_id) ?? null
-      : null;
     const settings = [
-      ['Mode', duty.mode],
-      ['Size', duty.size || 'automatic'],
-      ['Persona', duty.persona || 'none'],
-      ['Project', duty.project ? projectNameOf(duty.project, projectNames) : 'none'],
-      ['Assignee', duty.assignee || 'none'],
-      ...(dotsSupported && duty.dot_id ? [['Dot', dotMatch?.name || duty.dot_id]] : []),
-      ['Next check', duty.next_check_at && !info.waiting && duty.status === 'active'
-        ? `${nextText} (${formatTime(duty.next_check_at)})`
+      ['Cadence', cadence || 'adaptive'],
+      ['Mode', task.mode || 'read'],
+      ['Size', task.tool && task.model ? `${task.tool}:${task.model}` : (task.size || 'automatic')],
+      ['Member', task.member_name || task.member_id || 'none'],
+      ...(task.team_id ? [['Team', task.team_name || task.team_id]] : []),
+      ['Persona', task.persona || 'member default'],
+      ['Project', task.project ? projectNameOf(task.project, projectNames, task.project_name) : 'none'],
+      ['Source', task.source || 'store'],
+      ['Next check', task.next_check_at && !info.waiting && task.status === 'open'
+        ? `${nextText} (${formatTime(task.next_check_at)})`
         : nextText],
-      ['Last run', duty.last_run_at ? formatTime(duty.last_run_at) : 'never'],
-      ['Created', formatTime(duty.created_at)],
+      ['Last run', task.last_run_at ? formatTime(task.last_run_at) : 'never'],
+      ['Created', formatTime(task.created_at)],
     ];
-    settingsWrap.replaceChildren(el('dl', { class: 'duty-settings' },
+    settingsWrap.replaceChildren(el('dl', { class: 'kv-settings' },
       settings.flatMap(([k, v]) => [
         el('dt', { text: k }),
-        k === 'Dot' && duty.dot_id
-          ? el('dd', {}, el('button', { type: 'button', class: 'dot-resp-title', onclick: () => open('dot', duty.dot_id), text: String(v) }))
-          : el('dd', { text: String(v) }),
+        k === 'Team' && task.team_id
+          ? el('dd', {}, el('button', { type: 'button', class: 'link-title', onclick: () => open('team', task.team_id), text: String(v) }))
+          : k === 'Member' && task.member_id
+            ? el('dd', {}, el('button', { type: 'button', class: 'link-title', onclick: () => open('member', task.member_id), text: String(v) }))
+            : el('dd', { text: String(v) }),
       ])));
 
-    const ordered = orderDutyMessages(messages);
+    const ordered = orderMessages(messages);
     messagesWrap.replaceChildren(ordered.length
-      ? el('ul', { class: 'list duty-messages' }, ordered.map(dutyMessageItem))
+      ? el('ul', { class: 'list conv-messages' }, ordered.map((m) => messageItem(m, task.member_name || task.title)))
       : el('p', { class: 'muted', text: 'No messages yet.' }));
 
-    const runs = Array.isArray(duty.runs) ? duty.runs : [];
+    const runs = Array.isArray(task.runs) ? task.runs : [];
     runsWrap.replaceChildren(runs.length
-      ? el('ul', { class: 'list' }, runs.map(dutyRunItem))
+      ? el('ul', { class: 'list' }, runs.map(runSummaryItem))
       : el('p', { class: 'muted', text: 'No runs yet.' }));
   };
 
-  const refreshDuty = async ({ silent = false } = {}) => {
+  const refreshTask = async ({ silent = false } = {}) => {
     try {
-      const [nextDuty, nextMessages] = await Promise.all([
-        api('GET', `/duties/${encoded}`),
-        api('GET', `/duties/${encoded}/messages?limit=200`).catch(() => null),
+      const [nextTask, nextMessages] = await Promise.all([
+        api('GET', `/tasks/${encoded}`),
+        api('GET', `/tasks/${encoded}/messages?limit=200`).catch(() => null),
       ]);
       if (!rootWrap.isConnected) return;
-      duty = nextDuty;
-      messages = Array.isArray(nextMessages) ? nextMessages : (nextDuty.messages ?? []);
+      task = nextTask;
+      messages = Array.isArray(nextMessages) ? nextMessages : (nextTask.messages ?? []);
       setError('');
       syncView();
     } catch (err) {
@@ -805,21 +1779,21 @@ async function showDuty(id) {
         setError(err.message);
         showError(err);
       } else if (err.status === 404) {
-        setError('This duty no longer exists.');
+        setError('This task no longer exists.');
       }
     }
   };
 
   toggleBtn.addEventListener('click', async () => {
-    const action = duty.status === 'active' ? 'pause' : 'resume';
+    const action = task.status === 'paused' ? 'resume' : 'pause';
     setError('');
     toggleBtn.disabled = true;
     toggleBtn.textContent = action === 'pause' ? 'Pausing…' : 'Resuming…';
     try {
-      const { updated } = await toggleDutyPause(duty);
-      duty = { ...duty, ...updated };
+      const { updated } = await toggleTaskPause(task);
+      task = { ...task, ...updated };
       syncView();
-      toast(action === 'pause' ? 'Duty paused' : 'Duty resumed');
+      toast(action === 'pause' ? 'Task paused' : 'Task resumed');
       changed();
     } catch (err) {
       setError(err.message);
@@ -833,10 +1807,10 @@ async function showDuty(id) {
     runBtn.disabled = true;
     runBtn.textContent = 'Starting…';
     try {
-      await triggerDutyRun(duty);
-      toast('Duty run started');
+      await triggerTaskRun(task);
+      toast('Task run started');
       changed();
-      setTimeout(() => { if (rootWrap.isConnected) refreshDuty({ silent: true }); }, 1200);
+      setTimeout(() => { if (rootWrap.isConnected) refreshTask({ silent: true }); }, 1200);
     } catch (err) {
       setError(err.message);
       showError(err);
@@ -844,36 +1818,53 @@ async function showDuty(id) {
     }
   });
 
-  deleteBtn.addEventListener('click', () => {
-    confirmBar.hidden = false;
-    cancelDeleteBtn.focus();
-  });
-  cancelDeleteBtn.addEventListener('click', () => {
-    confirmBar.hidden = true;
-    deleteBtn.focus();
-  });
-  confirmDeleteBtn.addEventListener('click', async () => {
+  wakeBtn.addEventListener('click', async () => {
     setError('');
-    confirmDeleteBtn.disabled = true;
-    confirmDeleteBtn.textContent = 'Deleting…';
+    wakeBtn.disabled = true;
     try {
-      await api('DELETE', `/duties/${encoded}`, {});
-      toast('Duty deleted');
+      await api('POST', `/tasks/${encoded}/wake`, {});
+      toast('Task woken for next tick');
       changed();
-      await open('duties');
+      await refreshTask({ silent: true });
     } catch (err) {
       setError(err.message);
       showError(err);
-      confirmDeleteBtn.disabled = false;
-      confirmDeleteBtn.textContent = 'Confirm delete';
+      syncView();
     }
   });
+
+  if (deleteBtn) {
+    deleteBtn.addEventListener('click', () => {
+      confirmBar.hidden = false;
+      cancelDeleteBtn.focus();
+    });
+    cancelDeleteBtn.addEventListener('click', () => {
+      confirmBar.hidden = true;
+      deleteBtn.focus();
+    });
+    confirmDeleteBtn.addEventListener('click', async () => {
+      setError('');
+      confirmDeleteBtn.disabled = true;
+      confirmDeleteBtn.textContent = 'Deleting…';
+      try {
+        await api('DELETE', `/tasks/${encoded}`, {});
+        toast('Task deleted');
+        changed();
+        await open('recurring');
+      } catch (err) {
+        setError(err.message);
+        showError(err);
+        confirmDeleteBtn.disabled = false;
+        confirmDeleteBtn.textContent = 'Confirm delete';
+      }
+    });
+  }
 
   const replyInput = el('textarea', {
     rows: 3,
     maxlength: 10000,
     required: true,
-    placeholder: 'Reply to this duty…',
+    placeholder: 'Reply to this recurring task…',
   });
   const replyBtn = el('button', { type: 'submit', class: 'primary', text: 'Send reply' });
   const sendReply = async () => {
@@ -887,14 +1878,14 @@ async function showDuty(id) {
     replyBtn.disabled = true;
     replyBtn.textContent = 'Sending…';
     try {
-      const created = await api('POST', `/duties/${encoded}/messages`, { text });
+      const created = await api('POST', `/tasks/${encoded}/messages`, { text });
       replyInput.value = '';
       messages = [...messages, created];
-      duty = { ...duty, awaiting_reply: 0, status: 'active' };
+      task = { ...task, awaiting_reply: 0 };
       syncView();
       toast('Reply sent');
       changed();
-      await refreshDuty({ silent: true });
+      await refreshTask({ silent: true });
     } catch (err) {
       setError(err.message);
       showError(err);
@@ -926,383 +1917,30 @@ async function showDuty(id) {
       clearInterval(poll);
       return;
     }
-    if (!document.hidden) refreshDuty({ silent: true });
-  }, DUTY_POLL_MS);
-
-  rootWrap.append(
-    errorBanner,
-    statusWrap,
-    el('div', { class: 'actions start' }, toggleBtn, runBtn, deleteBtn),
-    confirmBar,
-    el('section', {}, el('h3', { text: 'Goal' }), el('p', { class: 'duty-goal', text: duty.goal })),
-    el('section', {}, el('h3', { text: 'Settings' }), settingsWrap),
-    el('section', {}, el('h3', { text: 'Conversation' }), messagesWrap, replyForm),
-    el('section', {}, el('h3', { text: 'Last runs' }), runsWrap),
-    el('p', {}, el('button', { type: 'button', onclick: () => open('duties'), text: 'All duties' })),
-  );
-
-  return [duty.title, rootWrap];
-}
-
-// ---- Dots ---------------------------------------------------------------------------------
-
-function dotMessageItem(msg, dotName) {
-  const meta = dotMessageMeta(msg, dotName);
-  return el('li', { class: meta.itemClass },
-    el('div', { class: 'meta' },
-      el('strong', { text: meta.senderLabel }),
-      meta.kindLabel ? el('span', { class: meta.badgeClass, text: `${meta.kindMarker} ${meta.kindLabel}` }) : null,
-      el('span', { text: formatTime(msg.at) }),
-      meta.role === 'user' ? el('span', { class: 'muted', text: msg.read_at ? 'read' : 'unread' }) : null),
-    el('p', { class: 'duty-msg-text', text: msg.text }));
-}
-
-function dotResponsibilityItem(duty, { projectNames, now, onUpdated, setError, showWaitingQuestion = false }) {
-  const info = dutyStatusOf(duty);
-  const running = isDutyRunning(duty);
-  const summary = dutyLastRunSummary(duty);
-  const nextText = formatDutyNextCheck(duty, now);
-
-  const toggleBtn = el('button', {
-    type: 'button',
-    text: duty.status === 'active' ? 'Pause' : 'Resume',
-  });
-  const runBtn = el('button', {
-    type: 'button',
-    class: 'primary',
-    disabled: running,
-    text: running ? 'Running…' : 'Run now',
-  });
-
-  toggleBtn.addEventListener('click', async () => {
-    const action = duty.status === 'active' ? 'pause' : 'resume';
-    setError('');
-    toggleBtn.disabled = true;
-    toggleBtn.textContent = action === 'pause' ? 'Pausing…' : 'Resuming…';
-    try {
-      await toggleDutyPause(duty);
-      toast(action === 'pause' ? 'Duty paused' : 'Duty resumed');
-      changed();
-      await onUpdated();
-    } catch (err) {
-      setError(err.message);
-      showError(err);
-      toggleBtn.disabled = false;
-      toggleBtn.textContent = duty.status === 'active' ? 'Pause' : 'Resume';
-    }
-  });
-
-  runBtn.addEventListener('click', async () => {
-    setError('');
-    runBtn.disabled = true;
-    runBtn.textContent = 'Starting…';
-    try {
-      await triggerDutyRun(duty);
-      toast('Duty run started');
-      changed();
-      setTimeout(() => { onUpdated(); }, 1000);
-    } catch (err) {
-      setError(err.message);
-      showError(err);
-      runBtn.disabled = false;
-      runBtn.textContent = 'Run now';
-    }
-  });
-
-  const questionText = showWaitingQuestion && duty.waiting_question?.text ? String(duty.waiting_question.text).trim() : '';
-
-  return el('li', { class: `item dot-resp${info.waiting ? ' duty-waiting' : ''}` },
-    el('div', { class: 'head' },
-      el('button', {
-        type: 'button',
-        class: 'dot-resp-title',
-        onclick: () => open('duty', duty.id),
-        text: duty.title,
-      }),
-      el('span', { class: 'badge-group' },
-        dutyBadge(duty),
-        running ? el('span', { class: 'badge running', text: 'Running' }) : null)),
-    el('div', { class: 'meta' },
-      el('span', { text: `${duty.mode} mode` }),
-      el('span', { text: `Next check: ${nextText}` }),
-      duty.project ? el('span', { text: `Project ${projectNameOf(duty.project, projectNames)}` }) : null,
-      duty.persona ? el('span', { text: `Persona ${duty.persona}` }) : null),
-    questionText ? el('p', { class: 'dot-question-quote', text: `? ${questionText}` }) : null,
-    running
-      ? el('p', { class: 'duty-summary', text: summary ? `Run in progress… Last: ${summary}` : 'Run in progress…' })
-      : summary
-        ? el('p', { class: 'duty-summary muted', text: summary })
-        : el('p', { class: 'duty-summary muted', text: duty.last_run_at ? `Last run ${formatTime(duty.last_run_at)}` : 'Never run.' }),
-    el('div', { class: 'dot-resp-actions' },
-      info.waiting ? el('button', { type: 'button', onclick: () => open('duty', duty.id), text: 'Open & reply' }) : null,
-      toggleBtn,
-      runBtn));
-}
-
-async function showDots() {
-  const dots = await api('GET', '/dots');
-  const list = Array.isArray(dots) ? dots : [];
-  setDotsState(true, list);
-  if (list.length === 1) return showDot(list[0].id);
-  if (!list.length) {
-    return ['Dots', el('p', { class: 'muted', text: 'No dots yet. Create one with "crewboss dot add <name>".' })];
-  }
-  const views = await Promise.all(list.map((d) => api('GET', `/dots/${encodeURIComponent(d.id)}`).catch(() => d)));
-  return ['Dots',
-    el('ul', { class: 'list' }, views.map((dot) => {
-      const split = splitDotResponsibilities(dot.responsibilities ?? [], { dotName: dot.name });
-      const needs = split.needsYou.length;
-      const inProg = split.inProgress.length;
-      const active = split.keepingAnEye.length;
-      return el('li', {},
-        el('button', {
-          type: 'button',
-          class: `card duty-card${needs ? ' duty-waiting' : ''}`,
-          onclick: () => open('dot', dot.id),
-        },
-        el('span', { class: 'head-line' },
-          el('span', { class: 'title', text: dot.name }),
-          el('span', { class: 'badge-group' },
-            needs ? el('span', { class: 'badge waiting', text: `${needs} needs you` }) : null,
-            inProg ? el('span', { class: 'badge running', text: `${inProg} in progress` }) : null,
-            !needs && !inProg ? el('span', { class: 'badge active', text: `${active} active` }) : null)),
-        el('span', { class: 'meta' },
-          el('span', { text: `${dot.mode || 'write'} mode` }),
-          el('span', { text: dot.brief_at ? `Daily brief ${dot.brief_at}` : 'No daily brief' }),
-          dot.persona ? el('span', { text: `Persona ${dot.persona}` }) : null),
-        dot.rules?.trim() ? el('span', { class: 'duty-summary muted', text: dot.rules.trim() }) : null));
-    }))];
-}
-
-async function showDot(id) {
-  const encoded = encodeURIComponent(id);
-  const [initialDot, initialMessages, projectNames] = await Promise.all([
-    api('GET', `/dots/${encoded}`),
-    api('GET', `/dots/${encoded}/messages?limit=200`).catch(() => null),
-    projectsMap().catch(() => new Map()),
-  ]);
-  const initialHomeDuty = initialDot.home_duty_id
-    ? await api('GET', `/duties/${encodeURIComponent(initialDot.home_duty_id)}`).catch(() => null)
-    : null;
-
-  let dot = initialDot;
-  let messages = Array.isArray(initialMessages) ? initialMessages : (initialDot.messages ?? []);
-  let homeDuty = initialHomeDuty;
-  let pendingReply = null;
-  let pollTimer = null;
-
-  const rootWrap = el('div', { class: 'stack' });
-  const errorBanner = el('div', { class: 'inline-error', role: 'alert', hidden: true });
-  const setError = (msg) => {
-    errorBanner.textContent = msg || '';
-    errorBanner.hidden = !msg;
-  };
-
-  const profileWrap = el('div');
-  const needsYouWrap = el('div');
-  const inProgressWrap = el('div');
-  const keepingAnEyeWrap = el('div');
-  const inactiveWrap = el('div');
-  const messagesWrap = el('div');
-
-  const syncView = () => {
-    const now = Date.now();
-    const homeRunning = isDutyRunning(homeDuty);
-    const thinking = isDotThinking(messages, pendingReply);
-    if (!thinking && pendingReply) pendingReply = null;
-    const showThinking = thinking || homeRunning;
-
-    const rulesText = typeof dot.rules === 'string' ? dot.rules.trim() : '';
-    profileWrap.replaceChildren(el('div', { class: 'dot-profile' },
-      el('div', { class: 'meta' },
-        el('span', { class: 'badge active', text: `${dot.mode || 'write'} mode` }),
-        el('span', { text: dot.brief_at ? `Daily brief: ${dot.brief_at}` : 'Daily brief: off' }),
-        dot.persona ? el('span', { text: `Persona: ${dot.persona}` }) : null,
-        dot.size ? el('span', { text: `Size: ${dot.size}` }) : null,
-        showThinking ? el('span', { class: 'badge running', text: 'Answering' }) : null),
-      rulesText
-        ? el('div', { class: 'stack-tight' },
-          el('span', { class: 'muted', text: 'Rules' }),
-          el('p', { class: 'dot-rules', text: rulesText }))
-        : el('p', { class: 'muted', text: 'No rules configured.' })));
-
-    const ordered = orderDutyMessages(messages);
-    messagesWrap.replaceChildren(...presentChildren([
-      ordered.length
-        ? el('ul', { class: 'list duty-messages' }, ordered.map((m) => dotMessageItem(m, dot.name)))
-        : el('p', { class: 'muted', text: 'No messages yet. Say hello below.' }),
-      showThinking
-        ? el('div', { class: 'dot-thinking', role: 'status', 'aria-live': 'polite' },
-          el('span', { class: 'dot-thinking-pulse', 'aria-hidden': 'true' }),
-          el('span', { text: `${dot.name} is thinking…` }))
-        : null,
-    ]));
-
-    const split = splitDotResponsibilities(dot.responsibilities ?? [], {
-      homeDuty,
-      homeRunning: showThinking,
-      dotName: dot.name,
-    });
-    const itemOpts = { projectNames, now, onUpdated: () => refreshDot({ silent: true }), setError };
-
-    needsYouWrap.replaceChildren(
-      el('div', { class: 'dot-section-head' },
-        el('h3', { text: 'Needs you' }),
-        el('span', { class: 'muted', text: String(split.needsYou.length) })),
-      split.needsYou.length
-        ? el('ul', { class: 'list' }, split.needsYou.map((d) => dotResponsibilityItem(d, { ...itemOpts, showWaitingQuestion: true })))
-        : el('p', { class: 'muted', text: 'Nothing waiting for your reply.' }));
-
-    inProgressWrap.replaceChildren(
-      el('div', { class: 'dot-section-head' },
-        el('h3', { text: 'In progress' }),
-        el('span', { class: 'muted', text: String(split.inProgress.length) })),
-      split.inProgress.length
-        ? el('ul', { class: 'list' }, split.inProgress.map((item) => (item.isDotTurn
-          ? el('li', { class: 'item dot-resp' },
-            el('div', { class: 'head' },
-              el('strong', { text: item.title }),
-              el('span', { class: 'badge running', text: 'Running' })),
-            el('p', { class: 'duty-summary muted', text: 'Working on your latest conversation turn…' }))
-          : dotResponsibilityItem(item, itemOpts))))
-        : el('p', { class: 'muted', text: 'Nothing running right now.' }));
-
-    keepingAnEyeWrap.replaceChildren(
-      el('div', { class: 'dot-section-head' },
-        el('h3', { text: 'Keeping an eye on' }),
-        el('span', { class: 'muted', text: String(split.keepingAnEye.length) })),
-      split.keepingAnEye.length
-        ? el('ul', { class: 'list' }, split.keepingAnEye.map((d) => dotResponsibilityItem(d, itemOpts)))
-        : el('p', { class: 'muted', text: 'No active responsibilities.' }));
-
-    inactiveWrap.replaceChildren(...presentChildren([
-      split.inactive.length
-        ? el('details', { class: 'panel' },
-          el('summary', { text: `Paused & done (${split.inactive.length})` }),
-          el('ul', { class: 'list' }, split.inactive.map((d) => dotResponsibilityItem(d, itemOpts))))
-        : null,
-    ]));
-  };
-
-  const schedulePoll = (initial = false) => {
-    clearTimeout(pollTimer);
-    if (!initial && !rootWrap.isConnected) return;
-    const fast = Boolean(pendingReply) || isDutyRunning(homeDuty);
-    pollTimer = setTimeout(async () => {
-      if (!rootWrap.isConnected) return;
-      if (!document.hidden) await refreshDot({ silent: true });
-      schedulePoll();
-    }, fast ? DOT_FAST_POLL_MS : DUTY_POLL_MS);
-  };
-
-  const refreshDot = async ({ silent = false } = {}) => {
-    try {
-      const [nextDot, nextMessages] = await Promise.all([
-        api('GET', `/dots/${encoded}`),
-        api('GET', `/dots/${encoded}/messages?limit=200`).catch(() => null),
-      ]);
-      const nextHome = nextDot.home_duty_id
-        ? await api('GET', `/duties/${encodeURIComponent(nextDot.home_duty_id)}`).catch(() => null)
-        : null;
-      if (!rootWrap.isConnected) return;
-      dot = nextDot;
-      messages = Array.isArray(nextMessages) ? nextMessages : (nextDot.messages ?? []);
-      homeDuty = nextHome;
-      if (!isDotThinking(messages, pendingReply)) pendingReply = null;
-      setError('');
-      syncView();
-    } catch (err) {
-      if (err instanceof Unauthorized) {
-        showError(err);
-        return;
-      }
-      if (isDotsApiMissing(err)) {
-        setDotsState(false, []);
-        return;
-      }
-      if (!silent) {
-        setError(err.message);
-        showError(err);
-      } else if (err.status === 404) {
-        setError('This dot no longer exists.');
-      }
-    }
-  };
-
-  const replyInput = el('textarea', {
-    rows: 3,
-    maxlength: 10000,
-    required: true,
-    placeholder: `Message ${dot.name}…`,
-  });
-  const replyBtn = el('button', { type: 'submit', class: 'primary', text: 'Send' });
-  const sendReply = async () => {
-    setError('');
-    const text = replyInput.value.trim();
-    if (!text) {
-      setError('Message cannot be empty.');
-      replyInput.focus();
-      return;
-    }
-    replyBtn.disabled = true;
-    replyBtn.textContent = 'Sending…';
-    try {
-      const created = await api('POST', `/dots/${encoded}/messages`, { text });
-      replyInput.value = '';
-      if (!messages.some((m) => m.id === created.id)) messages = [...messages, created];
-      pendingReply = { afterId: created.id, sentAt: created.at };
-      syncView();
-      changed();
-      schedulePoll();
-    } catch (err) {
-      setError(err.message);
-      showError(err);
-    } finally {
-      replyBtn.disabled = false;
-      replyBtn.textContent = 'Send';
-    }
-  };
-  replyInput.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      if (!replyBtn.disabled) sendReply();
-    }
-  });
-  const replyForm = el('form', {
-    class: 'form',
-    onsubmit: (e) => {
-      e.preventDefault();
-      sendReply();
-    },
-  },
-  field(`Talk to ${dot.name}`, replyInput),
-  el('div', { class: 'actions' }, replyBtn));
-
-  syncView();
-  schedulePoll(true);
+    if (!document.hidden) refreshTask({ silent: true });
+  }, POLL_MS);
 
   rootWrap.append(...presentChildren([
     errorBanner,
-    profileWrap,
+    statusWrap,
+    el('div', { class: 'actions start' }, toggleBtn, runBtn, wakeBtn, deleteBtn),
+    confirmBar,
+    task.goal ? el('section', {}, el('h3', { text: 'Goal' }), el('p', { class: 'info-box', text: task.goal })) : null,
+    el('section', {}, el('h3', { text: 'Settings' }), settingsWrap),
     el('section', {}, el('h3', { text: 'Conversation' }), messagesWrap, replyForm),
-    el('section', {}, needsYouWrap),
-    el('section', {}, inProgressWrap),
-    el('section', {}, keepingAnEyeWrap),
-    inactiveWrap,
-    knownDots.length > 1
-      ? el('p', {}, el('button', { type: 'button', onclick: () => open('dots'), text: 'All dots' }))
-      : null,
+    el('section', {}, el('h3', { text: 'Last runs' }), runsWrap),
+    el('p', {}, el('button', { type: 'button', onclick: () => open('recurring'), text: 'All recurring tasks' })),
   ]));
 
-  return [dot.name, rootWrap];
+  return [task.title || task.name || task.id, rootWrap];
 }
 
 // ---- Runs ---------------------------------------------------------------------------------
 
 async function showRuns(kind = '') {
-  const runs = await api('GET', `/runs?limit=100${kind ? `&kind=${kind}` : ''}`);
+  const runs = await api('GET', `/runs?limit=100${kind ? `&kind=${encodeURIComponent(kind)}` : ''}`);
   const select = el('select', { onchange: () => open('runs', select.value) },
-    options(['', 'agent', 'routine'], kind, { '': 'All', agent: 'Agents', routine: 'Routines' }));
+    options(RUN_KINDS, kind, RUN_KIND_LABELS));
   return ['Runs', el('div', { class: 'toolbar' }, field('Kind', select)),
     runs.length
       ? el('ul', { class: 'list' }, runs.map((run) => el('li', {},
@@ -1310,9 +1948,9 @@ async function showRuns(kind = '') {
           el('span', { class: 'head-line' }, el('span', { class: 'title', text: `${run.kind} · ${run.name}${run.repo ? ` · ${run.repo}` : ''}` }), badge(run.status)),
           el('span', { class: 'meta' },
             el('span', { text: formatTime(run.started_at) }),
-            el('span', { text: formatDuration(run.duration_ms) }),
+            el('span', { text: runDurationText(run) ?? '—' }),
             run.tool ? el('span', { text: `${run.tool}:${run.model}` }) : null,
-            run.exit_code !== null ? el('span', { text: `exit ${run.exit_code}` }) : null,
+            run.exit_code !== null && run.exit_code !== undefined ? el('span', { text: `exit ${run.exit_code}` }) : null,
             run.dry_run ? el('span', { text: 'dry run' }) : null),
           run.task ? el('span', { text: run.task }) : null,
           run.summary ? el('span', { class: 'muted', text: run.summary }) : null))))
@@ -1375,14 +2013,22 @@ function eventsBlock(run) {
 async function showRun(id) {
   const run = await api('GET', `/runs/${encodeURIComponent(id)}`);
   const pre = (text) => el('pre', { class: 'body', text });
+  const duration = runDurationText(run);
   return [`${run.kind} · ${run.name}${run.repo ? ` · ${run.repo}` : ''}`,
     el('p', { class: 'meta' },
       badge(run.status),
       run.tool ? el('span', { text: `${run.tool}:${run.model}` }) : null,
       el('span', { text: `started ${formatTime(run.started_at)}` }),
-      el('span', { text: formatDuration(run.duration_ms) }),
-      run.exit_code !== null ? el('span', { text: `exit ${run.exit_code}` }) : null,
+      run.ended_at ? el('span', { text: `ended ${formatTime(run.ended_at)}` }) : null,
+      duration ? el('span', { text: duration }) : null,
+      run.exit_code !== null && run.exit_code !== undefined ? el('span', { text: `exit ${run.exit_code}` }) : null,
       run.dry_run ? el('span', { text: 'dry run' }) : null),
+    run.member_id || run.team_id || run.task_id
+      ? el('div', { class: 'actions start' },
+        run.member_id ? el('button', { type: 'button', onclick: () => open('member', run.member_id), text: 'Open member' }) : null,
+        run.team_id ? el('button', { type: 'button', onclick: () => open('team', run.team_id), text: 'Open team' }) : null,
+        run.task_id ? el('button', { type: 'button', onclick: () => open('task', run.task_id), text: 'Open task' }) : null)
+      : null,
     run.summary ? el('p', { text: run.summary }) : null,
     run.task ? el('h3', { text: 'Task' }) : null,
     run.task ? pre(run.task) : null,
@@ -1398,9 +2044,9 @@ async function showRun(id) {
     run.log_dir ? el('p', { class: 'muted', text: `Logs: ${run.log_dir}` }) : null];
 }
 
-// ---- CEOs ---------------------------------------------------------------------------------
+// ---- CEOs (Presence) ----------------------------------------------------------------------
 
-/** A main Claude Code session with a presence: the agents it directs and their latest events. */
+/** A main session with a presence: the agents it directs and their latest events. */
 async function showCeo(session) {
   const presence = await api('GET', '/presence');
   const ceo = presence.find((entry) => entry.session === session);
@@ -1491,7 +2137,7 @@ async function showMemory(q = '', scope = '') {
       await open('memory', q, scope);
     } catch (err) { showError(err); }
   } },
-  field('Scope (global, persona:<name>, project:<id>, routine:<name>)', newScope),
+  field('Scope (global, persona:<name>, project:<id>, task:<id>, team:<id>, member:<id>)', newScope),
   field('Text', newText),
   el('div', { class: 'actions' }, el('button', { type: 'submit', class: 'primary', text: 'Add note' })));
 
@@ -1516,8 +2162,20 @@ async function showMemory(q = '', scope = '') {
 }
 
 const PANELS = {
-  dots: showDots, dot: showDot, tasks: showTasks, newTask: showNewTask, task: showTask, routines: showRoutines,
-  duties: showDuties, duty: showDuty, runs: showRuns, run: showRun, ceo: showCeo, reports: showReports, report: showReport, memory: showMemory,
+  teams: showTeams,
+  team: showTeam,
+  members: showMembers,
+  member: showMember,
+  tasks: showTasks,
+  newTask: showNewTask,
+  recurring: showRecurring,
+  task: showTask,
+  runs: showRuns,
+  run: showRun,
+  ceo: showCeo,
+  reports: showReports,
+  report: showReport,
+  memory: showMemory,
 };
 
 function menu() {
@@ -1526,12 +2184,10 @@ function menu() {
       const btn = el('button', {
         type: 'button',
         'data-panel': name,
-        hidden: (name === 'duties' && !dutiesSupported) || (name === 'dots' && !dotsSupported),
         onclick: () => open(name),
-        text: name === 'dots' ? dotHudLabel(knownDots) : label,
+        text: name === 'teams' ? teamHudLabel(knownTeams) : label,
       });
-      if (name === 'duties') dutyMenuButtons.add(btn);
-      if (name === 'dots') dotMenuButtons.add(btn);
+      if (name === 'teams') teamMenuButtons.add(btn);
       return btn;
     }));
 }
@@ -1552,7 +2208,7 @@ function startPlain(reason) {
   host = {
     closable: false,
     show: (...content) => section.replaceChildren(...content),
-    close: () => render('tasks'),
+    close: () => render('teams'),
   };
   route();
 }
@@ -1578,35 +2234,21 @@ async function start() {
     }
   }
   try {
-    await api('GET', '/duties');
-    setDutiesSupported(true);
+    const teams = await api('GET', '/teams');
+    setTeamsState(Array.isArray(teams) ? teams : []);
   } catch (err) {
     if (err instanceof Unauthorized) {
       showError(err);
       return;
     }
-    if (isDutiesApiMissing(err)) setDutiesSupported(false);
-  }
-  try {
-    const dots = await api('GET', '/dots');
-    setDotsState(true, Array.isArray(dots) ? dots : []);
-  } catch (err) {
-    if (err instanceof Unauthorized) {
-      showError(err);
-      return;
-    }
-    if (isDotsApiMissing(err)) setDotsState(false, []);
   }
   let result;
   try {
     const office = await withTimeout(import('./office.js'), OFFICE_TIMEOUT_MS, 'loading the office');
     result = await office.mountOffice(main, {
       api, el, toast, showError, Unauthorized, menu, open, closePanel, withTimeout,
-      isDutiesSupported: () => dutiesSupported,
-      setDutiesSupported,
-      isDotsSupported: () => dotsSupported,
-      getKnownDots: () => knownDots,
-      setDotsState,
+      setTeamsState,
+      getKnownTeams: () => knownTeams,
       loadTimeoutMs: OFFICE_TIMEOUT_MS,
       setHost: (h) => { host = h; },
       onChange: (fn) => {
