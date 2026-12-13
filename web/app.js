@@ -10,9 +10,13 @@ import {
   presentChildren, projectNameOf, projectNamesOf, sortRecurringTasks, splitTeamActivity, taskLastRunSummary,
   taskStatusOf, teamHudLabel, teamMetricOf,
 } from './logic.js';
+import {
+  createEventStream, mergeStreamMessage, mergeStreamRun, runEventFromStreamMessage,
+} from './stream.js';
 
 const main = document.getElementById('main');
 const statusBox = document.getElementById('status');
+const stream = createEventStream({ url: '/api/stream' });
 
 const STATUS_LABELS = { open: 'Open', in_progress: 'In progress', paused: 'Paused', done: 'Done' };
 const ONE_OFF_COLUMNS = ['open', 'in_progress', 'done'];
@@ -122,6 +126,8 @@ let stopOffice = null;
 
 function showError(err) {
   if (err instanceof Unauthorized) {
+    stream.close();
+    disposePanelsExcept(null);
     if (stopOffice) stopOffice();
     stopOffice = null;
     document.body.classList.remove('office-mode');
@@ -139,8 +145,53 @@ function showError(err) {
 let host = null;
 let current = null; // [name, ...args] of the panel on screen
 const changeListeners = new Set();
+const panelCleanups = new Map();
 
-/** Tell the office (or anyone listening) that data changed, so it polls now. */
+function bindPanelCleanup(seq, fn) {
+  if (typeof fn !== 'function') return;
+  if (seq !== renderSeq) {
+    try { fn(); } catch { /* ignore */ }
+    return;
+  }
+  let list = panelCleanups.get(seq);
+  if (!list) {
+    list = [];
+    panelCleanups.set(seq, list);
+  }
+  list.push(fn);
+}
+
+function disposePanelsExcept(keepSeq = null) {
+  for (const [key, list] of [...panelCleanups.entries()]) {
+    if (key === keepSeq) continue;
+    panelCleanups.delete(key);
+    for (const fn of list) {
+      try { fn(); } catch { /* ignore */ }
+    }
+  }
+}
+
+function createCoalescedRefresh(runFn) {
+  let inFlight = false;
+  let again = false;
+  return async function trigger(...args) {
+    if (inFlight) {
+      again = true;
+      return;
+    }
+    inFlight = true;
+    try {
+      do {
+        again = false;
+        await runFn(...args);
+      } while (again);
+    } finally {
+      inFlight = false;
+    }
+  };
+}
+
+/** Tell the office (or anyone listening) that data changed, so it refreshes now. */
 function changed() {
   for (const fn of changeListeners) fn();
 }
@@ -200,8 +251,9 @@ function fromHash(hash) {
 function closePanel() {
   current = null;
   renderSeq += 1;
+  disposePanelsExcept(null);
   document.title = 'crewboss';
-  if (location.hash) history.pushState(null, '', location.pathname);
+  if (location.hash) history.pushState(null, '', `${location.pathname}${location.search}`);
   host.close();
 }
 
@@ -227,11 +279,14 @@ async function render(name, ...args) {
   current = [name, ...args];
   renderSeq += 1;
   const seq = renderSeq;
+  disposePanelsExcept(seq);
   try {
     const [title, ...content] = await panel(...args);
     if (seq === renderSeq) show(title, ...content);
+    else disposePanelsExcept(renderSeq);
   } catch (err) {
     if (seq !== renderSeq) return;
+    disposePanelsExcept(null);
     showError(err);
   }
 }
@@ -240,7 +295,7 @@ async function render(name, ...args) {
 async function open(name, ...args) {
   if (!PANELS[name]) return;
   const hash = toHash(name, args);
-  if (location.hash !== hash) history.pushState(null, '', hash);
+  if (location.hash !== hash) history.pushState(null, '', `${location.pathname}${location.search}${hash}`);
   await render(name, ...args);
 }
 
@@ -252,6 +307,7 @@ function route() {
   else if (host.closable) {
     current = null;
     renderSeq += 1;
+    disposePanelsExcept(null);
     document.title = 'crewboss';
     host.close();
   } else render('teams');
@@ -259,9 +315,6 @@ function route() {
 window.addEventListener('popstate', route);
 
 // ---- Shared conversation, proposal & recurring-task UI helpers ----------------------------
-
-const POLL_MS = 5000;
-const FAST_POLL_MS = 2500;
 
 function messageItem(msg, fallbackSender) {
   const meta = conversationMessageMeta(msg, fallbackSender);
@@ -387,7 +440,6 @@ function recurringTaskRow(task, { projectNames, runs = [], now, onUpdated, setEr
         await triggerTaskRun(task);
         toast(`Task "${task.title || task.name}" started`);
         changed();
-        setTimeout(() => { onUpdated?.(); }, 1000);
       } catch (err) {
         setError?.(err.message);
         showError(err);
@@ -461,7 +513,8 @@ function memberCard(m) {
 // ---- Teams (Activity View) ----------------------------------------------------------------
 
 async function showTeams() {
-  const [teams, runs, oneOffTasks] = await Promise.all([
+  const seq = renderSeq;
+  const [teams, initialRuns, initialOneOff] = await Promise.all([
     api('GET', '/teams'),
     api('GET', '/runs?limit=100').catch(() => []),
     api('GET', `/tasks?done_since=${localDateParam()}`).catch(() => []),
@@ -469,6 +522,9 @@ async function showTeams() {
   const list = Array.isArray(teams) ? teams : [];
   setTeamsState(list);
   if (list.length === 1) return showTeam(list[0].id);
+
+  let runs = Array.isArray(initialRuns) ? initialRuns : [];
+  let oneOffTasks = Array.isArray(initialOneOff) ? initialOneOff : [];
 
   const formError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
   const nameInput = el('input', { required: true, autocomplete: 'off', placeholder: 'e.g. Platform' });
@@ -509,10 +565,10 @@ async function showTeams() {
       el('details', { class: 'panel', open: true }, el('summary', { text: 'New team' }), createForm)];
   }
 
-  const views = await Promise.all(list.map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
-  return ['Teams',
-    el('details', { class: 'panel' }, el('summary', { text: 'New team' }), createForm),
-    el('ul', { class: 'list' }, views.map((team) => {
+  let views = await Promise.all(list.map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
+  const listWrap = el('div');
+  const renderTeamsList = () => {
+    listWrap.replaceChildren(el('ul', { class: 'list' }, views.map((team) => {
       const split = splitTeamActivity(team, { runs, oneOffTasks });
       const metric = teamMetricOf(team);
       const metricText = formatTeamMetric(metric);
@@ -538,10 +594,52 @@ async function showTeams() {
           team.lead ? el('span', { text: `Lead: ${team.lead.name}` }) : null,
           el('span', { text: team.brief_at ? `Daily brief ${team.brief_at}` : 'No daily brief' }),
           split.idleMembers.length ? el('span', { text: `${split.idleMembers.length} idle` }) : null)));
-    }))];
+    })));
+  };
+  renderTeamsList();
+
+  const refreshTeams = createCoalescedRefresh(async () => {
+    if (!listWrap.isConnected) return;
+    try {
+      const [nextTeams, nextRuns, nextOneOff] = await Promise.all([
+        api('GET', '/teams'),
+        api('GET', '/runs?limit=100').catch(() => runs),
+        api('GET', `/tasks?done_since=${localDateParam()}`).catch(() => oneOffTasks),
+      ]);
+      if (!listWrap.isConnected) return;
+      const nextList = Array.isArray(nextTeams) ? nextTeams : [];
+      setTeamsState(nextList);
+      runs = Array.isArray(nextRuns) ? nextRuns : runs;
+      oneOffTasks = Array.isArray(nextOneOff) ? nextOneOff : oneOffTasks;
+      views = await Promise.all(nextList.map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
+      if (!listWrap.isConnected) return;
+      renderTeamsList();
+    } catch (err) {
+      if (err instanceof Unauthorized) showError(err);
+    }
+  });
+
+  bindPanelCleanup(seq, stream.subscribe('run', (ev) => {
+    if (!ev || !listWrap.isConnected) return;
+    runs = mergeStreamRun(runs, ev);
+    renderTeamsList();
+    if (ev.phase === 'finished') refreshTeams();
+  }));
+  bindPanelCleanup(seq, stream.subscribe('message', (ev) => {
+    if (!ev || !listWrap.isConnected) return;
+    if (ev.owner_kind === 'task') refreshTeams();
+  }));
+  bindPanelCleanup(seq, stream.onResume(() => {
+    if (listWrap.isConnected) refreshTeams();
+  }));
+
+  return ['Teams',
+    el('details', { class: 'panel' }, el('summary', { text: 'New team' }), createForm),
+    listWrap];
 }
 
 async function showTeam(id) {
+  const seq = renderSeq;
   const encoded = encodeURIComponent(id);
   const [initialTeam, initialMessages, initialRuns, initialOneOff, projectNames] = await Promise.all([
     api('GET', `/teams/${encoded}`),
@@ -556,7 +654,6 @@ async function showTeam(id) {
   let runs = Array.isArray(initialRuns) ? initialRuns : [];
   let oneOffTasks = Array.isArray(initialOneOff) ? initialOneOff : [];
   let pendingReply = null;
-  let pollTimer = null;
 
   const rootWrap = el('div', { class: 'stack' });
   const errorBanner = el('div', { class: 'inline-error', role: 'alert', hidden: true });
@@ -801,25 +898,12 @@ async function showTeam(id) {
       await api('POST', `/teams/${encoded}/run`, {});
       toast(`Team "${team.name}" round started`);
       changed();
-      setTimeout(() => { if (rootWrap.isConnected) refreshTeam({ silent: true }); }, 1000);
     } catch (err) {
       setError(err.message);
       showError(err);
       syncView();
     }
   });
-
-  const schedulePoll = (initial = false) => {
-    clearTimeout(pollTimer);
-    if (!initial && !rootWrap.isConnected) return;
-    const teamRunning = runs.some((r) => !r.dry_run && r.status === 'running' && r.kind === 'team' && String(r.team_id) === String(team.id));
-    const fast = Boolean(pendingReply) || teamRunning;
-    pollTimer = setTimeout(async () => {
-      if (!rootWrap.isConnected) return;
-      if (!document.hidden) await refreshTeam({ silent: true });
-      schedulePoll();
-    }, fast ? FAST_POLL_MS : POLL_MS);
-  };
 
   const refreshTeam = async ({ silent = false } = {}) => {
     try {
@@ -850,6 +934,7 @@ async function showTeam(id) {
       }
     }
   };
+  const scheduleRefreshTeam = createCoalescedRefresh(() => refreshTeam({ silent: true }));
 
   const replyInput = el('textarea', {
     rows: 3,
@@ -871,11 +956,10 @@ async function showTeam(id) {
     try {
       const created = await api('POST', `/teams/${encoded}/messages`, { text });
       replyInput.value = '';
-      if (!messages.some((m) => m.id === created.id)) messages = [...messages, created];
+      messages = mergeStreamMessage(messages, created);
       pendingReply = { afterId: created.id, sentAt: created.at };
       syncView();
       changed();
-      schedulePoll();
     } catch (err) {
       setError(err.message);
       showError(err);
@@ -900,8 +984,41 @@ async function showTeam(id) {
   field(`Talk to ${team.lead?.name || team.name}`, replyInput),
   el('div', { class: 'actions' }, replyBtn));
 
+  const runAffectsTeam = (ev) => {
+    if (!ev) return false;
+    if (ev.team_id !== null && ev.team_id !== undefined && String(ev.team_id) === String(team.id)) return true;
+    if (ev.member_id && (team.members ?? []).some((m) => String(m.id) === String(ev.member_id))) return true;
+    if (ev.task_id && (team.tasks ?? []).some((t) => String(t.id) === String(ev.task_id))) return true;
+    return false;
+  };
+
+  bindPanelCleanup(seq, stream.subscribe('run', (ev) => {
+    if (!ev || !rootWrap.isConnected) return;
+    runs = mergeStreamRun(runs, ev);
+    syncView();
+    if (runAffectsTeam(ev) && (ev.phase === 'finished' || ev.kind === 'member' || ev.kind === 'task')) {
+      scheduleRefreshTeam();
+    }
+  }));
+
+  bindPanelCleanup(seq, stream.subscribe('message', (ev) => {
+    if (!ev || !rootWrap.isConnected) return;
+    if (ev.owner_kind === 'team' && String(ev.owner_id) === String(team.id)) {
+      messages = mergeStreamMessage(messages, ev);
+      if (!isTeamThinking(messages, pendingReply)) pendingReply = null;
+      syncView();
+      return;
+    }
+    if (ev.owner_kind === 'task' && (team.tasks ?? []).some((t) => String(t.id) === String(ev.owner_id))) {
+      scheduleRefreshTeam();
+    }
+  }));
+
+  bindPanelCleanup(seq, stream.onResume(() => {
+    if (rootWrap.isConnected) scheduleRefreshTeam();
+  }));
+
   syncView();
-  schedulePoll(true);
 
   rootWrap.append(...presentChildren([
     errorBanner,
@@ -926,7 +1043,8 @@ async function showTeam(id) {
 // ---- Members & Agents ---------------------------------------------------------------------
 
 async function showMembers() {
-  const [members, teams, runs, oneOffTasks, recurringTasks, personas] = await Promise.all([
+  const seq = renderSeq;
+  const [members, teams, initialRuns, initialOneOff, initialRecurring, personas] = await Promise.all([
     api('GET', '/members'),
     api('GET', '/teams').catch(() => []),
     api('GET', '/runs?limit=100').catch(() => []),
@@ -934,44 +1052,98 @@ async function showMembers() {
     api('GET', '/tasks?recurring=true').catch(() => []),
     api('GET', '/personas').catch(() => []),
   ]);
-  const teamList = Array.isArray(teams) ? teams : [];
-  const memberList = Array.isArray(members) ? members : [];
+  let teamList = Array.isArray(teams) ? teams : [];
+  let memberList = Array.isArray(members) ? members : [];
   const personaList = Array.isArray(personas) ? personas : [];
+  let runs = Array.isArray(initialRuns) ? initialRuns : [];
+  let oneOffTasks = Array.isArray(initialOneOff) ? initialOneOff : [];
+  let recurringTasks = Array.isArray(initialRecurring) ? initialRecurring : [];
 
   // Fetch team views to grab each member's `last_run` summary.
-  const teamViews = await Promise.all(teamList.slice(0, 20).map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
-  const lastRunByMember = new Map();
-  const teamPausedMap = new Map();
-  for (const tv of teamViews) {
-    teamPausedMap.set(String(tv.id), Boolean(tv.paused_at));
-    for (const m of tv.members ?? []) {
-      if (m.last_run) lastRunByMember.set(String(m.id), m.last_run);
-    }
-  }
+  let teamViews = await Promise.all(teamList.slice(0, 20).map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
 
-  const enriched = memberList.map((m) => buildMemberState(
-    { ...m, last_run: m.last_run ?? lastRunByMember.get(String(m.id)) ?? null },
-    { runs, recurringTasks, oneOffTasks, teamPaused: m.team_id ? teamPausedMap.get(String(m.team_id)) : false },
-  ));
-
-  // Group members by team.
-  const groups = [];
-  const byTeam = new Map();
-  const independent = [];
-  for (const m of enriched) {
-    if (!m.teamId) independent.push(m);
-    else {
-      const key = String(m.teamId);
-      if (!byTeam.has(key)) byTeam.set(key, []);
-      byTeam.get(key).push(m);
+  const groupsWrap = el('div');
+  const renderGroups = () => {
+    const lastRunByMember = new Map();
+    const teamPausedMap = new Map();
+    for (const tv of teamViews) {
+      teamPausedMap.set(String(tv.id), Boolean(tv.paused_at));
+      for (const m of tv.members ?? []) {
+        if (m.last_run) lastRunByMember.set(String(m.id), m.last_run);
+      }
     }
-  }
-  const sortGroup = (arr) => arr.sort((a, b) => (b.lead - a.lead) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
-  for (const t of teamList) {
-    const arr = byTeam.get(String(t.id));
-    if (arr?.length) groups.push({ teamId: t.id, name: t.name, paused: Boolean(t.paused_at), members: sortGroup(arr) });
-  }
-  if (independent.length) groups.push({ teamId: null, name: 'Independent', paused: false, members: sortGroup(independent) });
+
+    const enriched = memberList.map((m) => buildMemberState(
+      { ...m, last_run: m.last_run ?? lastRunByMember.get(String(m.id)) ?? null },
+      { runs, recurringTasks, oneOffTasks, teamPaused: m.team_id ? teamPausedMap.get(String(m.team_id)) : false },
+    ));
+
+    // Group members by team.
+    const groups = [];
+    const byTeam = new Map();
+    const independent = [];
+    for (const m of enriched) {
+      if (!m.teamId) independent.push(m);
+      else {
+        const key = String(m.teamId);
+        if (!byTeam.has(key)) byTeam.set(key, []);
+        byTeam.get(key).push(m);
+      }
+    }
+    const sortGroup = (arr) => arr.sort((a, b) => (b.lead - a.lead) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    for (const t of teamList) {
+      const arr = byTeam.get(String(t.id));
+      if (arr?.length) groups.push({ teamId: t.id, name: t.name, paused: Boolean(t.paused_at), members: sortGroup(arr) });
+    }
+    if (independent.length) groups.push({ teamId: null, name: 'Independent', paused: false, members: sortGroup(independent) });
+
+    groupsWrap.replaceChildren(groups.length
+      ? el('div', { class: 'stack' }, groups.map((g) => el('section', { class: 'team-group' },
+        el('h3', { class: 'team-group-head' },
+          g.teamId
+            ? el('button', { type: 'button', class: 'group-link', onclick: () => open('team', g.teamId), text: g.name })
+            : el('span', { text: g.name }),
+          el('span', { class: 'badge-group' },
+            g.paused ? el('span', { class: 'badge paused', text: 'Paused' }) : null,
+            el('span', { class: 'muted', text: String(g.members.length) }))),
+        el('ul', { class: 'list' }, g.members.map((m) => el('li', {}, memberCard(m)))))))
+      : el('p', { class: 'muted', text: 'No members yet. Create a team or add one with "crewboss member add <name>".' }));
+  };
+  renderGroups();
+
+  const refreshMembers = createCoalescedRefresh(async () => {
+    if (!groupsWrap.isConnected) return;
+    try {
+      const [nextMembers, nextTeams, nextRuns, nextOneOff, nextRecurring] = await Promise.all([
+        api('GET', '/members'),
+        api('GET', '/teams').catch(() => teamList),
+        api('GET', '/runs?limit=100').catch(() => runs),
+        api('GET', `/tasks?done_since=${localDateParam()}`).catch(() => oneOffTasks),
+        api('GET', '/tasks?recurring=true').catch(() => recurringTasks),
+      ]);
+      if (!groupsWrap.isConnected) return;
+      memberList = Array.isArray(nextMembers) ? nextMembers : memberList;
+      teamList = Array.isArray(nextTeams) ? nextTeams : teamList;
+      runs = Array.isArray(nextRuns) ? nextRuns : runs;
+      oneOffTasks = Array.isArray(nextOneOff) ? nextOneOff : oneOffTasks;
+      recurringTasks = Array.isArray(nextRecurring) ? nextRecurring : recurringTasks;
+      teamViews = await Promise.all(teamList.slice(0, 20).map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
+      if (!groupsWrap.isConnected) return;
+      renderGroups();
+    } catch (err) {
+      if (err instanceof Unauthorized) showError(err);
+    }
+  });
+
+  bindPanelCleanup(seq, stream.subscribe('run', (ev) => {
+    if (!ev || !groupsWrap.isConnected) return;
+    runs = mergeStreamRun(runs, ev);
+    renderGroups();
+    if (ev.phase === 'finished') refreshMembers();
+  }));
+  bindPanelCleanup(seq, stream.onResume(() => {
+    if (groupsWrap.isConnected) refreshMembers();
+  }));
 
   // Quick form to start an ad-hoc agent run (POST /api/runs).
   const runError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
@@ -1024,17 +1196,7 @@ async function showMembers() {
 
   return ['Members & Agents',
     el('details', { class: 'panel' }, el('summary', { text: 'Start agent run' }), runAgentForm),
-    groups.length
-      ? el('div', { class: 'stack' }, groups.map((g) => el('section', { class: 'team-group' },
-        el('h3', { class: 'team-group-head' },
-          g.teamId
-            ? el('button', { type: 'button', class: 'group-link', onclick: () => open('team', g.teamId), text: g.name })
-            : el('span', { text: g.name }),
-          el('span', { class: 'badge-group' },
-            g.paused ? el('span', { class: 'badge paused', text: 'Paused' }) : null,
-            el('span', { class: 'muted', text: String(g.members.length) }))),
-        el('ul', { class: 'list' }, g.members.map((m) => el('li', {}, memberCard(m)))))))
-      : el('p', { class: 'muted', text: 'No members yet. Create a team or add one with "crewboss member add <name>".' }),
+    groupsWrap,
     personaList.length
       ? el('details', { class: 'panel' },
         el('summary', { text: `Configured personas (${personaList.length})` }),
@@ -1052,6 +1214,7 @@ async function showMembers() {
 }
 
 async function showMember(id) {
+  const seq = renderSeq;
   const encoded = encodeURIComponent(id);
   const [initialMember, initialMessages, initialRuns, initialOneOff, projectNames] = await Promise.all([
     api('GET', `/members/${encoded}`),
@@ -1066,7 +1229,6 @@ async function showMember(id) {
   let runs = Array.isArray(initialRuns) ? initialRuns : [];
   let oneOffTasks = Array.isArray(initialOneOff) ? initialOneOff : [];
   let pendingReply = null;
-  let pollTimer = null;
 
   const rootWrap = el('div', { class: 'stack' });
   const errorBanner = el('div', { class: 'inline-error', role: 'alert', hidden: true });
@@ -1199,7 +1361,6 @@ async function showMember(id) {
       await api('POST', `/members/${encoded}/run`, {});
       toast(`Shift started for ${member.name}`);
       changed();
-      setTimeout(() => { if (rootWrap.isConnected) refreshMember({ silent: true }); }, 1000);
     } catch (err) {
       setError(err.message);
       showError(err);
@@ -1236,6 +1397,7 @@ async function showMember(id) {
       }
     }
   };
+  const scheduleRefreshMember = createCoalescedRefresh(() => refreshMember({ silent: true }));
 
   const replyInput = el('textarea', {
     rows: 3,
@@ -1257,7 +1419,7 @@ async function showMember(id) {
     try {
       const created = await api('POST', `/members/${encoded}/messages`, { text });
       replyInput.value = '';
-      if (!messages.some((m) => m.id === created.id)) messages = [...messages, created];
+      messages = mergeStreamMessage(messages, created);
       pendingReply = { afterId: created.id, sentAt: created.at };
       syncView();
       toast(`Message delivered to ${member.name}`);
@@ -1286,18 +1448,41 @@ async function showMember(id) {
   field(`Message ${member.name}`, replyInput),
   el('div', { class: 'actions' }, replyBtn));
 
-  const schedulePoll = (initial = false) => {
-    clearTimeout(pollTimer);
-    if (!initial && !rootWrap.isConnected) return;
-    pollTimer = setTimeout(async () => {
-      if (!rootWrap.isConnected) return;
-      if (!document.hidden) await refreshMember({ silent: true });
-      schedulePoll();
-    }, pendingReply ? FAST_POLL_MS : POLL_MS);
+  const runAffectsMember = (ev) => {
+    if (!ev) return false;
+    if (ev.member_id !== null && ev.member_id !== undefined && String(ev.member_id) === String(member.id)) return true;
+    if (member.lead && member.team_id && ev.team_id !== null && ev.team_id !== undefined && String(ev.team_id) === String(member.team_id)) return true;
+    if (ev.task_id && (member.tasks ?? []).some((t) => String(t.id) === String(ev.task_id))) return true;
+    return false;
   };
 
+  bindPanelCleanup(seq, stream.subscribe('run', (ev) => {
+    if (!ev || !rootWrap.isConnected) return;
+    runs = mergeStreamRun(runs, ev);
+    syncView();
+    if (runAffectsMember(ev) && (ev.phase === 'finished' || ev.kind === 'member' || ev.kind === 'task')) {
+      scheduleRefreshMember();
+    }
+  }));
+
+  bindPanelCleanup(seq, stream.subscribe('message', (ev) => {
+    if (!ev || !rootWrap.isConnected) return;
+    if (ev.owner_kind === 'member' && String(ev.owner_id) === String(member.id)) {
+      messages = mergeStreamMessage(messages, ev);
+      if (!isTeamThinking(messages, pendingReply)) pendingReply = null;
+      syncView();
+      return;
+    }
+    if (ev.owner_kind === 'task' && (member.tasks ?? []).some((t) => String(t.id) === String(ev.owner_id))) {
+      scheduleRefreshMember();
+    }
+  }));
+
+  bindPanelCleanup(seq, stream.onResume(() => {
+    if (rootWrap.isConnected) scheduleRefreshMember();
+  }));
+
   syncView();
-  schedulePoll(true);
 
   rootWrap.append(...presentChildren([
     errorBanner,
@@ -1319,9 +1504,10 @@ async function showMember(id) {
 // ---- One-off Tasks ------------------------------------------------------------------------
 
 async function showTasks(project = '', status = 'all') {
+  const seq = renderSeq;
   const query = new URLSearchParams({ status });
   if (project) query.set('project', project);
-  const [tasks, projectNames] = await Promise.all([api('GET', `/tasks?${query}`), projectsMap()]);
+  const [initialTasks, projectNames] = await Promise.all([api('GET', `/tasks?${query}`), projectsMap()]);
 
   const filter = el('input', { type: 'search', value: project, placeholder: 'All projects' });
   const statusSelect = el('select', {}, options(['all', ...Object.keys(STATUS_LABELS)], status, { all: 'All', ...STATUS_LABELS }));
@@ -1330,22 +1516,46 @@ async function showTasks(project = '', status = 'all') {
     open('tasks', filter.value.trim(), statusSelect.value);
   } }, field('Project', filter, { grow: true }), field('Status', statusSelect), el('button', { type: 'submit', text: 'Filter' }));
 
-  const shownStatuses = status === 'all' ? [...ONE_OFF_COLUMNS, ...(tasks.some((t) => t.status === 'paused') ? ['paused'] : [])] : [status];
-  const columns = shownStatuses.map((s) => {
-    const items = tasks.filter((t) => t.status === s);
-    return el('section', { class: 'column', 'aria-labelledby': `col-${s}` },
-      el('h3', { id: `col-${s}` }, STATUS_LABELS[s] ?? s, ' ', el('span', { class: 'muted', text: String(items.length) })),
-      items.length
-        ? el('ul', { class: 'cards' }, items.map((task) => el('li', {}, taskCard(task, projectNames))))
-        : el('p', { class: 'muted', text: 'No tasks.' }));
+  const boardWrap = el('div', { class: 'stack' });
+  const renderBoard = (tasks) => {
+    const list = Array.isArray(tasks) ? tasks : [];
+    const shownStatuses = status === 'all' ? [...ONE_OFF_COLUMNS, ...(list.some((t) => t.status === 'paused') ? ['paused'] : [])] : [status];
+    boardWrap.replaceChildren(...shownStatuses.map((s) => {
+      const items = list.filter((t) => t.status === s);
+      return el('section', { class: 'column', 'aria-labelledby': `col-${s}` },
+        el('h3', { id: `col-${s}` }, STATUS_LABELS[s] ?? s, ' ', el('span', { class: 'muted', text: String(items.length) })),
+        items.length
+          ? el('ul', { class: 'cards' }, items.map((task) => el('li', {}, taskCard(task, projectNames))))
+          : el('p', { class: 'muted', text: 'No tasks.' }));
+    }));
+  };
+  renderBoard(initialTasks);
+
+  const refreshTasks = createCoalescedRefresh(async () => {
+    if (!boardWrap.isConnected) return;
+    try {
+      const freshTasks = await api('GET', `/tasks?${query}`);
+      if (!boardWrap.isConnected) return;
+      renderBoard(freshTasks);
+    } catch (err) {
+      if (err instanceof Unauthorized) showError(err);
+    }
   });
+
+  bindPanelCleanup(seq, stream.subscribe('run', (ev) => {
+    if (!ev || !boardWrap.isConnected) return;
+    if (ev.phase === 'finished' || ev.kind === 'member') refreshTasks();
+  }));
+  bindPanelCleanup(seq, stream.onResume(() => {
+    if (boardWrap.isConnected) refreshTasks();
+  }));
 
   return ['Tasks',
     el('div', { class: 'actions start' },
       el('button', { type: 'button', class: 'primary', onclick: () => open('newTask', project), text: 'New task' }),
       el('button', { type: 'button', onclick: () => open('recurring'), text: 'Recurring tasks' })),
     filterForm,
-    el('div', { class: 'stack' }, columns)];
+    boardWrap];
 }
 
 function taskCard(task, projectNames) {
@@ -1427,6 +1637,7 @@ function recurringTaskCard(task, projectNames, runs, now) {
 }
 
 async function showRecurring(status = 'all') {
+  const seq = renderSeq;
   const query = new URLSearchParams({ recurring: 'true' });
   if (status && status !== 'all') query.set('status', status);
   const [initialTasks, teams, members, initialRuns, projectNames] = await Promise.all([
@@ -1438,6 +1649,7 @@ async function showRecurring(status = 'all') {
   ]);
   const teamList = Array.isArray(teams) ? teams : [];
   const memberList = Array.isArray(members) ? members : [];
+  let currentTasks = Array.isArray(initialTasks) ? initialTasks : [];
   let runs = Array.isArray(initialRuns) ? initialRuns : [];
 
   const formError = el('div', { class: 'inline-error', role: 'alert', hidden: true });
@@ -1538,34 +1750,44 @@ async function showRecurring(status = 'all') {
         el('span', { class: 'muted', text: String(group.tasks.length) })),
       el('ul', { class: 'list' }, group.tasks.map((t) => el('li', {}, recurringTaskCard(t, projectNames, runs, now)))))));
   };
-  renderList(initialTasks);
+  renderList(currentTasks);
 
-  const poll = setInterval(async () => {
-    if (!listWrap.isConnected) {
-      clearInterval(poll);
-      return;
-    }
-    if (document.hidden) return;
+  const refreshRecurring = createCoalescedRefresh(async () => {
+    if (!listWrap.isConnected) return;
     try {
       const [freshTasks, freshRuns] = await Promise.all([
         api('GET', `/tasks?${query}`),
         api('GET', '/runs?limit=100').catch(() => runs),
       ]);
       if (!listWrap.isConnected) return;
+      currentTasks = Array.isArray(freshTasks) ? freshTasks : currentTasks;
       runs = Array.isArray(freshRuns) ? freshRuns : runs;
       pollError.hidden = true;
       pollError.textContent = '';
-      renderList(freshTasks);
+      renderList(currentTasks);
     } catch (err) {
       if (err instanceof Unauthorized) {
-        clearInterval(poll);
         showError(err);
         return;
       }
       pollError.textContent = `Could not refresh recurring tasks: ${err.message}`;
       pollError.hidden = false;
     }
-  }, POLL_MS);
+  });
+
+  bindPanelCleanup(seq, stream.subscribe('run', (ev) => {
+    if (!ev || !listWrap.isConnected) return;
+    runs = mergeStreamRun(runs, ev);
+    renderList(currentTasks);
+    if (ev.kind === 'task' || ev.task_id || ev.phase === 'finished') refreshRecurring();
+  }));
+  bindPanelCleanup(seq, stream.subscribe('message', (ev) => {
+    if (!ev || !listWrap.isConnected) return;
+    if (ev.owner_kind === 'task') refreshRecurring();
+  }));
+  bindPanelCleanup(seq, stream.onResume(() => {
+    if (listWrap.isConnected) refreshRecurring();
+  }));
 
   return ['Recurring tasks',
     el('details', { class: 'panel' }, el('summary', { text: 'New recurring task' }), createForm),
@@ -1577,13 +1799,14 @@ async function showRecurring(status = 'all') {
 // ---- Unified Task Detail (one-off or recurring) -------------------------------------------
 
 async function showTask(id) {
+  const seq = renderSeq;
   const encoded = encodeURIComponent(id);
   const [task, projectNames, members] = await Promise.all([
     api('GET', `/tasks/${encoded}`),
     projectsMap().catch(() => new Map()),
     api('GET', '/members').catch(() => []),
   ]);
-  if (isRecurringTask(task)) return showRecurringTaskDetail(task, projectNames);
+  if (isRecurringTask(task)) return showRecurringTaskDetail(task, projectNames, seq);
 
   const memberList = Array.isArray(members) ? members : [];
   const memberLabels = {
@@ -1666,7 +1889,7 @@ async function showTask(id) {
     el('p', {}, el('button', { type: 'button', onclick: () => open('tasks', task.project), text: `All tasks of ${projectName}` }))];
 }
 
-async function showRecurringTaskDetail(initialTask, projectNames) {
+async function showRecurringTaskDetail(initialTask, projectNames, seq = renderSeq) {
   const encoded = encodeURIComponent(initialTask.id);
   const initialMessages = await api('GET', `/tasks/${encoded}/messages?limit=200`).catch(() => null);
 
@@ -1784,6 +2007,8 @@ async function showRecurringTaskDetail(initialTask, projectNames) {
     }
   };
 
+  const scheduleRefreshTask = createCoalescedRefresh(() => refreshTask({ silent: true }));
+
   toggleBtn.addEventListener('click', async () => {
     const action = task.status === 'paused' ? 'resume' : 'pause';
     setError('');
@@ -1810,7 +2035,6 @@ async function showRecurringTaskDetail(initialTask, projectNames) {
       await triggerTaskRun(task);
       toast('Task run started');
       changed();
-      setTimeout(() => { if (rootWrap.isConnected) refreshTask({ silent: true }); }, 1200);
     } catch (err) {
       setError(err.message);
       showError(err);
@@ -1880,7 +2104,7 @@ async function showRecurringTaskDetail(initialTask, projectNames) {
     try {
       const created = await api('POST', `/tasks/${encoded}/messages`, { text });
       replyInput.value = '';
-      messages = [...messages, created];
+      messages = mergeStreamMessage(messages, created);
       task = { ...task, awaiting_reply: 0 };
       syncView();
       toast('Reply sent');
@@ -1910,15 +2134,31 @@ async function showRecurringTaskDetail(initialTask, projectNames) {
   field('Reply', replyInput),
   el('div', { class: 'actions' }, replyBtn));
 
-  syncView();
+  bindPanelCleanup(seq, stream.subscribe('run', (ev) => {
+    if (!ev || !rootWrap.isConnected) return;
+    const matchesTask = (ev.task_id !== null && ev.task_id !== undefined && String(ev.task_id) === String(task.id))
+      || (ev.owner?.kind === 'task' && ev.owner?.id !== null && ev.owner?.id !== undefined && String(ev.owner.id) === String(task.id));
+    if (!matchesTask) return;
+    task = { ...task, runs: mergeStreamRun(task.runs, ev, { max: 50 }) };
+    syncView();
+    scheduleRefreshTask();
+  }));
 
-  const poll = setInterval(() => {
-    if (!rootWrap.isConnected) {
-      clearInterval(poll);
-      return;
-    }
-    if (!document.hidden) refreshTask({ silent: true });
-  }, POLL_MS);
+  bindPanelCleanup(seq, stream.subscribe('message', (ev) => {
+    if (!ev || !rootWrap.isConnected) return;
+    if (ev.owner_kind !== 'task' || String(ev.owner_id) !== String(task.id)) return;
+    messages = mergeStreamMessage(messages, ev);
+    if (ev.direction === 'out' && ev.kind === 'question') task = { ...task, awaiting_reply: 1 };
+    else if (ev.direction === 'in') task = { ...task, awaiting_reply: 0 };
+    syncView();
+    scheduleRefreshTask();
+  }));
+
+  bindPanelCleanup(seq, stream.onResume(() => {
+    if (rootWrap.isConnected) scheduleRefreshTask();
+  }));
+
+  syncView();
 
   rootWrap.append(...presentChildren([
     errorBanner,
@@ -1938,11 +2178,16 @@ async function showRecurringTaskDetail(initialTask, projectNames) {
 // ---- Runs ---------------------------------------------------------------------------------
 
 async function showRuns(kind = '') {
-  const runs = await api('GET', `/runs?limit=100${kind ? `&kind=${encodeURIComponent(kind)}` : ''}`);
+  const seq = renderSeq;
+  const endpoint = `/runs?limit=100${kind ? `&kind=${encodeURIComponent(kind)}` : ''}`;
+  const initialRuns = await api('GET', endpoint);
+  let runs = Array.isArray(initialRuns) ? initialRuns : [];
   const select = el('select', { onchange: () => open('runs', select.value) },
     options(RUN_KINDS, kind, RUN_KIND_LABELS));
-  return ['Runs', el('div', { class: 'toolbar' }, field('Kind', select)),
-    runs.length
+  const listWrap = el('div');
+
+  const renderRuns = () => {
+    listWrap.replaceChildren(runs.length
       ? el('ul', { class: 'list' }, runs.map((run) => el('li', {},
         el('button', { type: 'button', class: 'card', onclick: () => open('run', run.id) },
           el('span', { class: 'head-line' }, el('span', { class: 'title', text: `${run.kind} · ${run.name}${run.repo ? ` · ${run.repo}` : ''}` }), badge(run.status)),
@@ -1954,10 +2199,34 @@ async function showRuns(kind = '') {
             run.dry_run ? el('span', { text: 'dry run' }) : null),
           run.task ? el('span', { text: run.task }) : null,
           run.summary ? el('span', { class: 'muted', text: run.summary }) : null))))
-      : el('p', { class: 'muted', text: 'No runs yet.' })];
-}
+      : el('p', { class: 'muted', text: 'No runs yet.' }));
+  };
+  renderRuns();
 
-const EVENT_POLL_MS = 3000;
+  const refreshRuns = createCoalescedRefresh(async () => {
+    if (!listWrap.isConnected) return;
+    try {
+      const fresh = await api('GET', endpoint);
+      if (!listWrap.isConnected) return;
+      if (Array.isArray(fresh)) runs = fresh;
+      renderRuns();
+    } catch (err) {
+      if (err instanceof Unauthorized) showError(err);
+    }
+  });
+
+  bindPanelCleanup(seq, stream.subscribe('run', (ev) => {
+    if (!ev || !listWrap.isConnected) return;
+    if (kind && ev.kind !== kind) return;
+    runs = mergeStreamRun(runs, ev, { max: 100 });
+    renderRuns();
+  }));
+  bindPanelCleanup(seq, stream.onResume(() => {
+    if (listWrap.isConnected) refreshRuns();
+  }));
+
+  return ['Runs', el('div', { class: 'toolbar' }, field('Kind', select)), listWrap];
+}
 
 /** One event of a run: agent to you (`out`) or you to agent (`in`). Text only. */
 function eventItem(event) {
@@ -1972,24 +2241,47 @@ function eventItem(event) {
 
 /**
  * The events of a run (both directions) and, while it runs, a field to write to the agent
- * (which reads it with `crewboss inbox`). The list refreshes every few seconds while it is on screen.
+ * (which reads it with `crewboss inbox`). New events arrive live over the shared SSE stream.
  */
-function eventsBlock(run) {
+function eventsBlock(run, seq) {
   const list = el('ul', { class: 'list events' });
   const empty = el('p', { class: 'muted', text: 'No events yet.' });
+  const seen = new Set();
   let last = 0;
   const add = (events) => {
     for (const event of events) {
+      if (!event || seen.has(event.id)) continue;
+      seen.add(event.id);
       list.append(eventItem(event));
       last = Math.max(last, event.id);
     }
     empty.hidden = last > 0;
   };
   add(run.events ?? []);
-  const poll = setInterval(async () => {
-    if (!list.isConnected) { clearInterval(poll); return; }
-    try { add(await api('GET', `/events?run=${run.id}&since=${last}&limit=200`)); } catch { /* try again on the next tick */ }
-  }, EVENT_POLL_MS);
+
+  bindPanelCleanup(seq, stream.subscribe('message', (ev) => {
+    if (!ev || !list.isConnected) return;
+    if (ev.owner_kind !== 'run' || String(ev.owner_id) !== String(run.id)) return;
+    const item = runEventFromStreamMessage(ev);
+    if (item) add([item]);
+  }));
+
+  bindPanelCleanup(seq, stream.subscribe('run', (ev) => {
+    if (!ev || !list.isConnected) return;
+    if (String(ev.id) === String(run.id) && ev.phase === 'finished' && seq === renderSeq) {
+      render('run', run.id);
+    }
+  }));
+
+  bindPanelCleanup(seq, stream.onResume(async () => {
+    if (!list.isConnected) return;
+    try {
+      add(await api('GET', `/events?run=${run.id}&since=${last}&limit=200`));
+    } catch (err) {
+      if (err instanceof Unauthorized) showError(err);
+    }
+  }));
+
   const input = el('textarea', { rows: 3, maxlength: 10000, placeholder: 'Message for the agent' });
   const send = el('button', { type: 'button', text: 'Send', onclick: async () => {
     const message = input.value.trim();
@@ -2011,6 +2303,7 @@ function eventsBlock(run) {
 }
 
 async function showRun(id) {
+  const seq = renderSeq;
   const run = await api('GET', `/runs/${encodeURIComponent(id)}`);
   const pre = (text) => el('pre', { class: 'body', text });
   const duration = runDurationText(run);
@@ -2032,7 +2325,7 @@ async function showRun(id) {
     run.summary ? el('p', { text: run.summary }) : null,
     run.task ? el('h3', { text: 'Task' }) : null,
     run.task ? pre(run.task) : null,
-    eventsBlock(run),
+    eventsBlock(run, seq),
     el('h3', { text: 'Answer' }),
     run.answer !== null
       ? pre(run.answer + (run.answer_truncated ? '\n\n[… truncated]' : ''))
@@ -2145,19 +2438,40 @@ async function showMemory(q = '', scope = '') {
     el('details', { class: 'panel' }, el('summary', { text: 'New note' }), addForm),
     searchForm,
     notes.length
-      ? el('ul', { class: 'list' }, notes.map((note) => el('li', { class: 'item' },
-        el('div', { class: 'head' },
-          el('span', { class: 'badge', text: note.scope }),
-          el('button', { type: 'button', class: 'danger', 'aria-label': `Delete note ${note.id}`, text: 'Delete', onclick: async () => {
-            if (!window.confirm('Delete this note?')) return;
-            try {
-              await api('DELETE', `/memory/${note.id}`);
-              toast('Note deleted');
-              await open('memory', q, scope);
-            } catch (err) { showError(err); }
-          } })),
-        el('p', { text: note.text }),
-        el('div', { class: 'meta' }, el('span', { text: note.author || 'anonymous' }), el('span', { text: formatTime(note.created_at) })))))
+      ? el('ul', { class: 'list' }, notes.map((note) => {
+        const deleteBtn = el('button', { type: 'button', class: 'danger', 'aria-label': `Delete note ${note.id}`, text: 'Delete' });
+        const cancelBtn = el('button', { type: 'button', text: 'Cancel' });
+        const confirmBtn = el('button', { type: 'button', class: 'danger', text: 'Confirm delete' });
+        const confirmBar = el('div', { class: 'confirm-bar', role: 'region', 'aria-label': 'Confirm delete note', hidden: true },
+          el('span', { text: 'Delete this note?' }),
+          el('div', { class: 'actions' }, cancelBtn, confirmBtn));
+        deleteBtn.addEventListener('click', () => {
+          confirmBar.hidden = false;
+          cancelBtn.focus();
+        });
+        cancelBtn.addEventListener('click', () => {
+          confirmBar.hidden = true;
+          deleteBtn.focus();
+        });
+        confirmBtn.addEventListener('click', async () => {
+          confirmBtn.disabled = true;
+          try {
+            await api('DELETE', `/memory/${note.id}`);
+            toast('Note deleted');
+            await open('memory', q, scope);
+          } catch (err) {
+            confirmBtn.disabled = false;
+            showError(err);
+          }
+        });
+        return el('li', { class: 'item' },
+          el('div', { class: 'head' },
+            el('span', { class: 'badge', text: note.scope }),
+            deleteBtn),
+          confirmBar,
+          el('p', { text: note.text }),
+          el('div', { class: 'meta' }, el('span', { text: note.author || 'anonymous' }), el('span', { text: formatTime(note.created_at) })));
+      }))
       : el('p', { class: 'muted', text: q ? 'No notes match.' : 'No notes yet.' })];
 }
 
@@ -2242,11 +2556,12 @@ async function start() {
       return;
     }
   }
+  stream.connect();
   let result;
   try {
     const office = await withTimeout(import('./office.js'), OFFICE_TIMEOUT_MS, 'loading the office');
     result = await office.mountOffice(main, {
-      api, el, toast, showError, Unauthorized, menu, open, closePanel, withTimeout,
+      api, el, toast, showError, Unauthorized, menu, open, closePanel, withTimeout, stream,
       setTeamsState,
       getKnownTeams: () => knownTeams,
       loadTimeoutMs: OFFICE_TIMEOUT_MS,

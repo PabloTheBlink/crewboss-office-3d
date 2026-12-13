@@ -7,9 +7,10 @@
  * with presence appear as CEOs in the executive office. Tasks are post-its on a whiteboard,
  * recurring tasks are on a wall calendar under a clock, reports are a filing cabinet, run history a
  * server rack and memory a bookshelf. Clicking an object opens its panel (built by app.js) beside
- * the scene; the HUD lists who is working and reaches every panel. The API is polled every few
- * seconds and the scene is updated in place. All text reaches the page as canvas drawings or
- * textContent, never as HTML. Pure decisions live in logic.js.
+ * the scene; the HUD lists who is working and reaches every panel. Updates arrive over the shared
+ * `/api/stream` SSE connection and update the scene in place (with a 5-minute safety refresh for
+ * non-stream state such as presence, watches, and external edits). All text reaches the page as
+ * canvas drawings or textContent, never as HTML. Pure decisions live in logic.js.
  */
 import {
   BOARD_TOP, CEO_DESK_X, CEO_SLOT_Z, MAX_CEOS, MAX_LOUNGE_SLOTS, ROOM_MIN_D, ROOM_MIN_W, SUITE_D, SUITE_W,
@@ -20,11 +21,13 @@ import {
   sharedLoungeSlotPlacement, signalPriority, signalsOf, sortRecurringTasks, taskStatusOf,
   viewAvoid, wallLayout, wholeBox, windowZs,
 } from './logic.js';
+import { mergeStreamRun, runEventFromStreamMessage } from './stream.js';
 
 const THREE_URL = './vendor/three.module.js';
 const ORBIT_URL = './vendor/OrbitControls.js';
 
-const POLL_MS = 5000;
+/** Slow safety refresh (5 min) for views not covered by /api/stream (CEO presence, watch metrics, external edits). */
+const SAFETY_REFRESH_MS = 5 * 60 * 1000;
 const WALL_H = 6.2;
 const BACK_Z = 0;
 const MAX_ROOMS = 12;
@@ -189,7 +192,7 @@ function createOffice(THREE, OrbitControls, root, ui) {
 }
 
 function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
-  const { api, el, showError, Unauthorized } = ui;
+  const { api, el, showError, Unauthorized, stream } = ui;
   const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
   const room = { w: ROOM_MIN_W, d: ROOM_MIN_D };
 
@@ -2844,14 +2847,34 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       : [el('div', { class: 'muted', text: 'Nobody is working.' })]));
   }
 
-  /** Once a second: elapsed times in the bubbles and in the list. */
+  /** Once a second: elapsed times in the bubbles/list and local expiry of brief note signals. */
   function tick() {
     if (document.hidden) return;
     const now = Date.now();
+    let hasNote = false;
     for (const char of memberChars.values()) {
+      if (char.signal?.kind === 'note') hasNote = true;
       if (char.state === 'working') refreshMemberText(char, now);
     }
-    for (const person of adHocPeople.values()) refreshAdHocText(person, now);
+    for (const person of adHocPeople.values()) {
+      if (person.signal?.kind === 'note') hasNote = true;
+      refreshAdHocText(person, now);
+    }
+    if (hasNote) {
+      const signals = signalsOf(state.events, now);
+      for (const char of memberChars.values()) {
+        if (char.signal?.kind === 'note' && char.m?.activeRun && !signals.get(char.m.activeRun.id)) {
+          setSignal(char, null);
+          refreshMemberText(char, now);
+        }
+      }
+      for (const person of adHocPeople.values()) {
+        if (person.signal?.kind === 'note' && !signals.get(person.run.id)) {
+          setSignal(person, null);
+          refreshAdHocText(person, now);
+        }
+      }
+    }
     for (const { span, startedAt } of timeSpans.values()) {
       span.textContent = formatElapsed(now - parseTime(startedAt));
     }
@@ -2862,71 +2885,169 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   }, 1000);
   cleanups.push(() => clearInterval(tickTimer));
 
-  // ---- Polling -----------------------------------------------------------------------------
+  // ---- Stream-driven updates + 5-minute safety refresh -------------------------------------
   let stopped = false;
-  let pollTimer = null;
-  let polling = false;
-  let again = false;
+  let safetyTimer = null;
+  let refreshing = false;
+  const pending = {
+    all: false,
+    runs: false,
+    tasks: false,
+    recurring: false,
+    presence: false,
+    teamIds: new Set(),
+  };
 
-  async function poll() {
-    if (polling) {
-      again = true;
-      return;
-    }
-    clearTimeout(pollTimer);
-    pollTimer = null;
+  function scheduleSafetyRefresh() {
+    clearTimeout(safetyTimer);
+    safetyTimer = null;
     if (stopped || document.hidden) return;
-    polling = true;
-    again = false;
+    safetyTimer = setTimeout(() => {
+      safetyTimer = null;
+      if (stopped || document.hidden) return;
+      requestFullRefresh();
+    }, SAFETY_REFRESH_MS);
+  }
+
+  function hasPendingRefresh() {
+    return pending.all || pending.runs || pending.tasks || pending.recurring
+      || pending.presence || pending.teamIds.size > 0;
+  }
+
+  function takePending() {
+    const batch = {
+      all: pending.all,
+      runs: pending.runs,
+      tasks: pending.tasks,
+      recurring: pending.recurring,
+      presence: pending.presence,
+      teamIds: [...pending.teamIds],
+    };
+    pending.all = false;
+    pending.runs = false;
+    pending.tasks = false;
+    pending.recurring = false;
+    pending.presence = false;
+    pending.teamIds.clear();
+    return batch;
+  }
+
+  async function loadAll() {
+    const since = state.events.length ? state.events[state.events.length - 1].id : 0;
+    const [teams, members, tasks, recurringTasks, runs, projects, presence, events] = await Promise.all([
+      api('GET', '/teams').then(async (list) => {
+        state.teamsError = null;
+        const arr = Array.isArray(list) ? list : [];
+        ui.setTeamsState?.(arr);
+        const views = await Promise.all(arr.slice(0, 20).map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
+        const viewMap = new Map(views.map((v) => [v.id, v]));
+        return arr.map((t) => viewMap.get(t.id) ?? t);
+      }).catch((err) => {
+        if (err instanceof Unauthorized) throw err;
+        state.teamsError = err.message;
+        return state.teams;
+      }),
+      api('GET', '/members').catch((err) => {
+        if (err instanceof Unauthorized) throw err;
+        return state.members;
+      }),
+      api('GET', `/tasks?done_since=${localDateParam()}`).then((list) => {
+        state.tasksError = null;
+        return Array.isArray(list) ? list : [];
+      }).catch((err) => {
+        if (err instanceof Unauthorized) throw err;
+        state.tasksError = err.message;
+        return [];
+      }),
+      api('GET', '/tasks?recurring=true').then((list) => (Array.isArray(list) ? list : [])).catch((err) => {
+        if (err instanceof Unauthorized) throw err;
+        return state.recurringTasks;
+      }),
+      api('GET', '/runs?limit=100'),
+      api('GET', '/projects'),
+      api('GET', '/presence').catch((err) => {
+        if (err instanceof Unauthorized) throw err;
+        return []; // the office works without CEOs
+      }),
+      api('GET', `/events?since=${since}&limit=200`).catch((err) => {
+        if (err instanceof Unauthorized) throw err;
+        return []; // without events, nobody signals
+      }),
+    ]);
+    if (stopped) return;
+    const seen = new Set(state.events.map((e) => e.id));
+    const added = (Array.isArray(events) ? events : []).filter((e) => !seen.has(e.id));
+    const allEvents = [...state.events, ...added].slice(-MAX_EVENTS);
+    Object.assign(state, {
+      teams, members, tasks, recurringTasks, runs, projects, presence, events: allEvents,
+      updated: new Date(), error: null,
+    });
+    applyData();
+  }
+
+  async function loadSlices(batch) {
+    const work = [];
+    if (batch.runs) {
+      work.push(api('GET', '/runs?limit=100').then((runs) => {
+        if (Array.isArray(runs)) state.runs = runs;
+      }));
+    }
+    if (batch.tasks) {
+      work.push(api('GET', `/tasks?done_since=${localDateParam()}`).then((list) => {
+        state.tasksError = null;
+        state.tasks = Array.isArray(list) ? list : [];
+      }).catch((err) => {
+        if (err instanceof Unauthorized) throw err;
+        state.tasksError = err.message;
+      }));
+    }
+    if (batch.recurring) {
+      work.push(api('GET', '/tasks?recurring=true').then((list) => {
+        if (Array.isArray(list)) state.recurringTasks = list;
+      }).catch((err) => {
+        if (err instanceof Unauthorized) throw err;
+      }));
+    }
+    if (batch.presence) {
+      work.push(api('GET', '/presence').then((list) => {
+        state.presence = Array.isArray(list) ? list : [];
+      }).catch((err) => {
+        if (err instanceof Unauthorized) throw err;
+      }));
+    }
+    for (const teamId of batch.teamIds) {
+      work.push(api('GET', `/teams/${encodeURIComponent(teamId)}`).then((detail) => {
+        const idx = state.teams.findIndex((t) => String(t.id) === String(teamId));
+        if (idx >= 0) {
+          const next = state.teams.slice();
+          next[idx] = detail;
+          state.teams = next;
+        }
+      }).catch((err) => {
+        if (err instanceof Unauthorized) throw err;
+      }));
+    }
+    await Promise.all(work);
+    if (stopped) return;
+    state.updated = new Date();
+    state.error = null;
+    applyData();
+  }
+
+  async function flushRefresh() {
+    if (refreshing || stopped || document.hidden) return;
+    if (!hasPendingRefresh()) return;
+    refreshing = true;
     try {
-      const since = state.events.length ? state.events[state.events.length - 1].id : 0;
-      const [teams, members, tasks, recurringTasks, runs, projects, presence, events] = await Promise.all([
-        api('GET', '/teams').then(async (list) => {
-          state.teamsError = null;
-          const arr = Array.isArray(list) ? list : [];
-          ui.setTeamsState?.(arr);
-          const views = await Promise.all(arr.slice(0, 20).map((t) => api('GET', `/teams/${encodeURIComponent(t.id)}`).catch(() => t)));
-          const viewMap = new Map(views.map((v) => [v.id, v]));
-          return arr.map((t) => viewMap.get(t.id) ?? t);
-        }).catch((err) => {
-          if (err instanceof Unauthorized) throw err;
-          state.teamsError = err.message;
-          return state.teams;
-        }),
-        api('GET', '/members').catch((err) => {
-          if (err instanceof Unauthorized) throw err;
-          return state.members;
-        }),
-        api('GET', `/tasks?done_since=${localDateParam()}`).then((list) => {
-          state.tasksError = null;
-          return Array.isArray(list) ? list : [];
-        }).catch((err) => {
-          if (err instanceof Unauthorized) throw err;
-          state.tasksError = err.message;
-          return [];
-        }),
-        api('GET', '/tasks?recurring=true').then((list) => (Array.isArray(list) ? list : [])).catch((err) => {
-          if (err instanceof Unauthorized) throw err;
-          return state.recurringTasks;
-        }),
-        api('GET', '/runs?limit=100'),
-        api('GET', '/projects'),
-        api('GET', '/presence').catch((err) => {
-          if (err instanceof Unauthorized) throw err;
-          return []; // the office works without CEOs
-        }),
-        api('GET', `/events?since=${since}&limit=200`).catch((err) => {
-          if (err instanceof Unauthorized) throw err;
-          return []; // without events, nobody signals
-        }),
-      ]);
-      if (stopped) return;
-      const allEvents = [...state.events, ...(Array.isArray(events) ? events : [])].slice(-MAX_EVENTS);
-      Object.assign(state, {
-        teams, members, tasks, recurringTasks, runs, projects, presence, events: allEvents,
-        updated: new Date(), error: null,
-      });
-      applyData();
+      while (!stopped && !document.hidden && hasPendingRefresh()) {
+        const batch = takePending();
+        if (batch.all) {
+          await loadAll();
+          scheduleSafetyRefresh();
+        } else {
+          await loadSlices(batch);
+        }
+      }
     } catch (err) {
       if (err instanceof Unauthorized) {
         stop();
@@ -2936,11 +3057,68 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
       state.error = err.message;
       updateHud();
     } finally {
-      polling = false;
+      refreshing = false;
     }
-    if (stopped || document.hidden) return;
-    if (again) poll();
-    else pollTimer = setTimeout(poll, POLL_MS);
+  }
+
+  function requestFullRefresh() {
+    pending.all = true;
+    flushRefresh();
+  }
+
+  function teamIdForRun(ev) {
+    if (ev?.team_id) return String(ev.team_id);
+    if (ev?.member_id) {
+      const m = state.members.find((entry) => String(entry.id) === String(ev.member_id));
+      if (m?.team_id) return String(m.team_id);
+    }
+    if (ev?.task_id) {
+      const t = state.recurringTasks.find((entry) => String(entry.id) === String(ev.task_id));
+      if (t?.team_id) return String(t.team_id);
+    }
+    return null;
+  }
+
+  if (stream) {
+    cleanups.push(stream.subscribe('run', (ev) => {
+      if (stopped || !ev) return;
+      state.runs = mergeStreamRun(state.runs, ev);
+      state.updated = new Date();
+      applyData();
+
+      pending.runs = true;
+      if (ev.kind === 'agent') pending.presence = true;
+      if (ev.kind === 'member' || ev.phase === 'finished') pending.tasks = true;
+      if (ev.kind === 'task' || ev.task_id) pending.recurring = true;
+      if (ev.phase === 'finished') {
+        const tid = teamIdForRun(ev);
+        if (tid) pending.teamIds.add(tid);
+        else if (ev.kind === 'team') pending.all = true;
+      }
+      flushRefresh();
+    }));
+
+    cleanups.push(stream.subscribe('message', (ev) => {
+      if (stopped || !ev) return;
+      if (ev.owner_kind === 'run') {
+        const item = runEventFromStreamMessage(ev);
+        if (!item || state.events.some((e) => e.id === item.id)) return;
+        state.events = [...state.events, item].slice(-MAX_EVENTS);
+        state.updated = new Date();
+        applyData();
+        return;
+      }
+      if (ev.owner_kind === 'task') {
+        pending.recurring = true;
+        const t = state.recurringTasks.find((entry) => String(entry.id) === String(ev.owner_id));
+        if (t?.team_id) pending.teamIds.add(String(t.team_id));
+        flushRefresh();
+      }
+    }));
+
+    cleanups.push(stream.onResume(() => {
+      if (!stopped) requestFullRefresh();
+    }));
   }
 
   // ---- Picking and hover ---------------------------------------------------------------------
@@ -3110,7 +3288,8 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   let lastPortrait = null;
   function resize() {
     const top = root.getBoundingClientRect().top + window.scrollY;
-    root.style.height = `${Math.max(360, window.innerHeight - top)}px`;
+    const available = Math.max(0, Math.floor(window.innerHeight - top));
+    if (available > 0) root.style.height = `${available}px`;
     const width = root.clientWidth;
     const height = root.clientHeight;
     if (!width || !height) return;
@@ -3266,18 +3445,19 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   const onVisibility = () => {
     if (document.hidden) {
       stopLoop();
-      clearTimeout(pollTimer);
-      pollTimer = null;
+      clearTimeout(safetyTimer);
+      safetyTimer = null;
     } else {
       startLoop();
-      poll();
+      scheduleSafetyRefresh();
+      if (!stream) requestFullRefresh();
     }
   };
   document.addEventListener('visibilitychange', onVisibility);
   cleanups.push(() => {
     stopped = true;
     stopLoop();
-    clearTimeout(pollTimer);
+    clearTimeout(safetyTimer);
     document.removeEventListener('visibilitychange', onVisibility);
   });
 
@@ -3296,11 +3476,13 @@ function buildOffice(THREE, OrbitControls, root, ui, cleanups, release) {
   // Removed first on stop (cleanups run in reverse), before forceContextLoss fires the event.
   cleanups.push(() => renderer.domElement.removeEventListener('webglcontextlost', onContextLost));
 
-  cleanups.push(ui.onChange(() => poll()));
+  cleanups.push(ui.onChange(() => requestFullRefresh()));
   drawBoardHeader({});
   updateCalendar([]);
   updateHud();
-  if (!document.hidden) startLoop();
-  poll();
+  if (!document.hidden) {
+    startLoop();
+    requestFullRefresh();
+  }
   return stop;
 }

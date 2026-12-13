@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+- Replace API polling across the 3D office scene and all web panels with a single shared SSE client (`web/stream.js`) connected to `GET /api/stream`, updating member desk/rest state, run panels, threads, and raised-hand question signals in place.
+- Close the SSE stream when the tab is hidden and reopen it with `Last-Event-ID` on visibilitychange, keeping only a single 5-minute safety refresh in `web/office.js` for non-stream state (CEO presence, watch metrics, and external edits).
+- Convert the repository into the `office` crewboss mod (`crewboss-mod.json` with `"name": "office"` and `"ui": "web"`) mounted at `/mods/office/` and embedded inside the crewboss panel shell, with relative asset paths, same-origin `/api/` calls, iframe-safe full-height layout, and inline note-delete confirmation.
+- Update README for `crewboss mod add <source>` and `"mods": {"office": {"ui": true}}` (removing the removed top-level `ui` key instructions).
+
 ## 0.4.0
 
 - Port the 3D office and web panels to crewboss 0.4 breaking APIs (`/api/teams`, `/api/members`, unified `/api/tasks`, `/api/runs`, `/api/watches`, `/api/proposals`) and remove all pre-0.4 concepts and endpoints.

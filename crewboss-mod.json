@@ -1,5 +1,5 @@
 {
-  "name": "office-3d",
-  "description": "3D office for crewboss 0.4: see teams, members, metrics, tasks, runs, presence and memory in a live 3D scene.",
+  "name": "office",
+  "description": "3D office view of teams, members, tasks and runs.",
   "ui": "web"
 }
